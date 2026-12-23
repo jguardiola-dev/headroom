@@ -28,8 +28,8 @@ def said():
 
 class WordsTest(unittest.TestCase):
     def test_everything_said_has_a_translation(self):
-        from views import METER_TIPS, STATES
-        texts = {*said(), *REASONS.values(), *METER_TIPS.values(), *(title for title, _ in STATES.values())}
+        from views import MEANINGS, METER_TIPS, STATES
+        texts = {*said(), *REASONS.values(), *METER_TIPS.values(), *MEANINGS.values(), *(title for title, _ in STATES.values())}
         self.assertGreater(len(texts), 60)
         self.assertEqual(sorted(text for text in texts if text not in ES), [])
 

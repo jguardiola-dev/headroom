@@ -14,6 +14,7 @@ from words import STATES
 
 MAX_BODY = 64 * 1024
 MAX_LABEL = 160
+MAX_COMMAND = 400
 MAX_AGENT = 40
 MAX_PATH = 1000
 MAX_WAIT_S = 25.0
@@ -148,7 +149,7 @@ class _Handler(BaseHTTPRequestHandler):
             kind = body.get("kind")
             if kind not in ("normal", "heavy"):
                 raise _Reject(400)
-            label = _text(body, "label")[:MAX_LABEL]
+            label = _text(body, "label")[:MAX_COMMAND]
             session = _text(body, "session")[:MAX_LABEL]
             wait_s = _wait_s(body)
             agent = _optional(body, "agent")[:MAX_AGENT]
@@ -192,7 +193,7 @@ class _Handler(BaseHTTPRequestHandler):
             kind = body.get("kind")
             if kind not in ("normal", "heavy"):
                 raise _Reject(400)
-            label, session = _text(body, "label")[:MAX_LABEL], _text(body, "session")[:MAX_LABEL]
+            label, session = _text(body, "label")[:MAX_COMMAND], _text(body, "session")[:MAX_LABEL]
             with server.lock:
                 ticket = governor.adopt(kind, label, session, time.monotonic(), _optional(body, "agent")[:MAX_AGENT])
             self._send(200, {"ok": True, "ticket": ticket})

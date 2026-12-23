@@ -111,6 +111,7 @@ class Panel(Views):
         self.history, self.agents, self.title_of, self.was_game = history, agents, title_of, was_game
         self.words, self.templates = Words(settings.config), templates or REASONS
         self.page, self.tab = None, TABS[0]  # None shows the readings
+        self.scroll = 0  # of the page that tells it all
         self.candidates = []  # programs the options offer to slow, or to take for games
         self.other_agents = []
         self.pictures, self.notice = {}, ""
@@ -249,7 +250,7 @@ class Panel(Views):
         self.dismiss()
 
     def show_page(self, page):
-        self.page, self.notice, self.is_sure = page, "", False
+        self.page, self.notice, self.is_sure, self.scroll = page, "", False, 0
         self.find_agents()
         # Kept as they were when the options opened: a list that moved would be clicked wrong.
         sample, config = self.latest(), self.settings.config
@@ -336,6 +337,8 @@ class Panel(Views):
                 with self.lock:
                     self.governor.gave_up.clear()
             del self.active[self.alert.kind]
+        if self.page == "details":
+            self.page = None
         self.button.call(False)
         self.draw()
 

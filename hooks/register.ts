@@ -128,10 +128,10 @@ async function admit(
   label: string,
   signal: AbortSignal,
 ): Promise<{ deny: string } | { ticket?: string; wish?: object }> {
-  // The panel shows one line of it, and the engine refuses very long requests.
+  // The panel shows the start of it, and the engine refuses very long requests.
   const wish = {
     kind,
-    label: label.slice(0, 160),
+    label: label.slice(0, 400),
     session: await $.session.id(),
     wait_s: 0,
     agent: 'Claude',
@@ -177,7 +177,9 @@ async function admit(
               'not run. Do not work around it: tell them it is waiting for them.'
             : `Headroom held this for ${patience / 60_000} minutes and did not run it: ${why}. ` +
               'Do not work around it: do lighter work, or tell the user and ' +
-              'try again later.',
+              'try again later. Reading files, and stopping a process (kill, ' +
+              'taskkill, Stop-Process), are never held: if something you started ' +
+              'yourself is still open and no longer needed, close it.',
       }
     }
 

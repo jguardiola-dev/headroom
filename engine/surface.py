@@ -22,11 +22,13 @@ class Surface:
         self.areas = []  # (x0, y0, x1, y1, action, what the pointer highlights)
         self.tips = []  # (x0, y0, x1, y1, explanation)
         self.pointer = None
-        self.on_move = None
+        self.on_move = self.on_wheel = None
+        self.fonts = {}
         self._tip = self._timer = None  # the explanation in sight, and the wait for the next
         self.canvas.bind("<Motion>", self._move)
         self.canvas.bind("<Leave>", self._leave)
         self.canvas.bind("<ButtonRelease-1>", self._click)
+        self.canvas.bind("<MouseWheel>", lambda event: self.on_wheel and self.on_wheel(-event.delta))
 
     def clear(self):
         self.canvas.delete("all")
@@ -48,27 +50,45 @@ class Surface:
         return self.canvas.create_rectangle(
             self.px(x0), self.px(y0), self.px(x1), self.px(y1), fill=fill, outline="")
 
+    def font(self, size, weight="normal"):
+        key = self.px(size), weight
+        if key not in self.fonts:  # Making one takes longer than measuring with it.
+            self.fonts[key] = tkinter.font.Font(root=self.canvas, font=("Segoe UI", -key[0], weight))
+        return self.fonts[key]
+
     def measure(self, text, size, weight="normal"):
-        font = tkinter.font.Font(root=self.canvas, font=("Segoe UI", -self.px(size), weight))
-        return font.measure(text) / self.scale
+        return self.font(size, weight).measure(text) / self.scale
 
     def clip(self, text, size, width):
         """Shorten to one line that fits width."""
-        text = " ".join(text.split())
-        font = tkinter.font.Font(root=self.canvas, font=("Segoe UI", -self.px(size)))
-        if font.measure(text) <= self.px(width):
+        text, font, most = " ".join(text.split()), self.font(size), self.px(width)
+        if font.measure(text) <= most:
             return text
-        while text and font.measure(text + "…") > self.px(width):
-            text = text[:-1]
-        return text + "…"
+        fits, too_long = 0, len(text)
+        while too_long - fits > 1:
+            middle = (fits + too_long) // 2
+            if font.measure(text[:middle] + "…") <= most:
+                fits = middle
+            else:
+                too_long = middle
+        return text[:fits] + "…"
+
+    def tall(self, text, size, width, weight="normal"):
+        """The height the text takes, wrapped to that width."""
+        item = self.canvas.create_text(0, 0, text=text, anchor="nw", width=self.px(width), font=("Segoe UI", -self.px(size), weight))
+        top, bottom = self.canvas.bbox(item)[1::2]
+        self.canvas.delete(item)
+        return (bottom - top) / self.scale
 
     def rule(self, y):
         self.canvas.create_line(self.px(PAD), self.px(y), self.px(WIDTH - PAD), self.px(y), fill=RULE)
         return y + 12
 
-    def area(self, x0, y0, x1, y1, action, fill=None, tip=None):
-        """A clickable area; fill draws it as a button."""
+    def area(self, x0, y0, x1, y1, action, fill=None, tip=None, is_under=False):
+        """A clickable area; fill draws it as a button; is_under puts it behind what is drawn already."""
         item = self.box(x0, y0, x1, y1, fill or self.canvas["bg"])
+        if is_under:
+            self.canvas.tag_lower(item)
         self.areas.append((x0, y0, x1, y1, action, item, fill or self.canvas["bg"]))
         if tip:
             self.tip(x0, y0, x1, y1, tip)

@@ -32,11 +32,15 @@ in sight.
 - Heavy jobs (builds, tests, installs...) also need clear headroom, and two run at
   once at most. One left running in the background counts for 90 seconds. When memory
   or another reading settles just under its limit, one at a time still runs.
-- Reading commands (`ls`, `git status`, `grep`...) and the usual ones that stop a
-  process (`kill`, `taskkill`, `docker stop`...) are never held.
+- Reading commands (`ls`, `git status`, `grep`...), web requests (`curl`...), changes to
+  single files (`cp`, `rm`, `sed`...) and the usual ones that stop a process (`kill`,
+  `taskkill`, `docker stop`...) are never held.
 
 It does not hold programs you start yourself, and it never pauses or closes
 anything that is already running.
+
+Click the top of the panel, or an alert, to see it all: why work waits, each command
+that waits or did not run and, when memory is short, what uses the most.
 
 The job rows say which session each job belongs to. Click a waiting job to put it
 first, or the star of its session to let its jobs go before those that came up to three

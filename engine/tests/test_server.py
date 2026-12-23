@@ -90,7 +90,7 @@ class ServerTest(unittest.TestCase):
     def test_grant_release_and_long_label(self):
         status, answer = self.acquire(label="x" * 500)
         self.assertEqual((status, answer["status"]), (200, "granted"))
-        self.assertEqual(len(self.state()["running"][0]["label"]), 160)
+        self.assertEqual(len(self.state()["running"][0]["label"]), 400)
         self.assertEqual(self.call("POST", "/release", {"ticket": answer["ticket"]})[1],
                          {"ok": True})
         self.assertEqual(self.state()["running"], [])

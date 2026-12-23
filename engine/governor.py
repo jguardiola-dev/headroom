@@ -331,7 +331,8 @@ class Governor:
         """Its agent has stopped waiting and will not run it: the user may have to tell it to go on."""
         item = self._tickets.get(ticket)
         if item is not None and item.granted is None:
-            self.gave_up[ticket] = {"session": item.session, "agent": item.agent, "label": item.label, "kind": item.kind}
+            self.gave_up[ticket] = {"session": item.session, "agent": item.agent, "label": item.label, "kind": item.kind,
+                                    "notes": [[key, params] for key, params in self._blockers(item, t)], "at": t}
             if len(self.gave_up) > MOST_KEPT:
                 del self.gave_up[next(iter(self.gave_up))]
         self.release(ticket, t)
@@ -490,4 +491,4 @@ class Governor:
                 "waiting": waiting, "running": running, "granted_total": self.granted_total,
                 "held_total": self.held_total, "mode": {"game": self._game, "away": self._away},
                 "max_heavy": self._max_heavy(), "preferred": sorted(self.preferred),
-                "idle_sessions": idle, "gave_up": list(self.gave_up.values())}
+                "idle_sessions": idle, "gave_up": [{**one, "ago_s": max(0.0, t - one["at"])} for one in self.gave_up.values()]}

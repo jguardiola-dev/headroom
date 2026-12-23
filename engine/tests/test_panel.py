@@ -19,6 +19,7 @@ import panel as panel_module  # noqa: E402
 from panel import Panel, make_dpi_aware  # noqa: E402
 from sensors import Proc, Sample  # noqa: E402
 from settings import Settings  # noqa: E402
+from views import PREAMBLE  # noqa: E402
 
 
 class NoProcesses:
@@ -301,6 +302,66 @@ class PanelTest(unittest.TestCase):
         self.assertIn("Tell the agent to carry on in: opencode", self.texts())
         self.panel.dismiss()
         self.assertEqual((self.governor.gave_up, self.panel.alert), ({}, None))
+
+    def test_the_top_opens_whole(self):
+        now = time.monotonic()
+        order = 'S="C:/some/folder"; cd "$S" && ' + "for P in 7801 7802 7805; do curl -s http://127.0.0.1:$P/exit; done; " * 2
+        self.settings.config["limits"]["ram"].update(pause=40, resume=30)
+        self.governor.observe(self.sample)
+        self.governor.give_up(self.governor.request("normal", order, "s", now, agent="opencode"), now)
+        self.governor.request("normal", order, "t", now, agent="Codex")
+        self.panel.check_alerts()
+        self.panel.draw()
+        self.assertNotIn(order.strip(), " ".join(self.texts()))
+        self.click("Tell the agent to carry on in: opencode")
+        self.assertEqual(self.panel.page, "details")
+        shown = " ".join(self.texts())
+        self.assertEqual(shown.count(order.strip()), 2)  # What was refused, and what waits.
+        self.assertIn("0 s ago · RAM", shown)
+        self.assertIn("Uses the most memory", shown)
+        self.click("Remove the alert")
+        self.assertEqual((self.panel.page, self.governor.gave_up), (None, {}))
+        self.click("Holding new work")
+        self.assertEqual(self.panel.page, "details")
+        self.click("Done")
+        self.assertIsNone(self.panel.page)
+
+    def test_what_does_not_fit_scrolls(self):
+        now = time.monotonic()
+        for i in range(8):
+            self.governor.give_up(self.governor.request("normal", "a long line\n" * 30, f"s{i}", now), now)
+        self.panel.check_alerts()
+        self.panel.show_page("details")
+        self.click("▼ More")
+        self.assertGreater(self.panel.scroll, 0)
+        self.panel.sheet.canvas.event_generate("<MouseWheel>", delta=-120000, x=9, y=99)
+        self.assertIn("▲ To the top", self.texts())
+        for self.panel.sheet.scale in (1.25, 1.5, 1.75):
+            self.panel.show_page("details")
+            while "▼ More" in self.texts() and self.panel.scroll < 9000:
+                before = self.panel.scroll
+                self.click("▼ More")
+                self.assertGreater(self.panel.scroll, before)
+            self.assertIn("▲ To the top", self.texts())
+        self.panel.sheet.scale = 1.0
+        self.panel.draw()
+        self.click("Remove the alert")
+        self.panel.show_page("details")
+        self.assertEqual(self.panel.scroll, 0)
+        self.assertNotIn("▼ More", self.texts())
+
+    def test_what_runs_is_never_left_out(self):
+        for order in ('OUT="$(npm run build)"; echo "$OUT"', "a=1&&make;ls", "$out=make; ls", "a=`make`; ls", "cd x; ls"):
+            shown = PREAMBLE.sub("", order)
+            self.assertEqual("make" in shown or "npm" in shown, "make" in order or "npm" in order, shown)
+        self.assertEqual(PREAMBLE.sub("", 'S="C:/a b"; cd "$S/x" && ls'), "ls")
+
+    def test_a_job_that_does_not_fit_is_told_whole(self):
+        order = 'cd "C:/some/folder" && npm run build -- --with a lot of things that do not fit in the strip'
+        self.governor.request("heavy", order, "s", time.monotonic())
+        self.panel.draw()
+        self.assertTrue(any(text.startswith("npm run build") for text in self.texts()))
+        self.assertTrue(any(tip[4].startswith(order) for tip in self.panel.sheet.tips))
 
     def test_a_session_with_nothing_queued_can_go_first(self):
         self.governor.cancel(self.governor.request("heavy", "x", "s", time.monotonic(), agent="opencode"), 0)

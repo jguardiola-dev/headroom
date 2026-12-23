@@ -42,6 +42,16 @@ ES = {
     "If it goes on, close the heaviest program and check the fans.": "Si sigue así, cierra lo que más gasta y mira los ventiladores.",
     "Nothing is being held. Close Headroom and open it again with /headroom.": "No se está reteniendo nada. Apaga Headroom y ábrelo con /headroom.",
     "{what} too hot": "{what} demasiado caliente", "CPU and GPU": "CPU y GPU", "No sensor readings": "Sin lecturas de los sensores",
+    # What is going on
+    "What is going on": "Qué está pasando", "See it all": "Verlo todo", "Uses the most memory": "Lo que más memoria usa", "Waiting": "En espera",
+    "Remove the alert": "Quitar el aviso", "▼ More": "▼ Más", "▲ To the top": "▲ Al principio", "The mouse wheel works too.": "También puedes usar la rueda del ratón.", "{time} ago": "hace {time}",
+    "Click to see it all: why, what waits and what to do.": "Pulsa para verlo todo: por qué, qué espera y qué hacer.",
+    "These did not run. Tell the agent to carry on in each conversation:": "Esto no se ejecutó. Dile al agente que siga en cada conversación:",
+    "Nothing is being held.": "No se está reteniendo nada.",
+    "Only heavy jobs wait: builds, tests, installs... The rest goes on.": "Solo esperan los trabajos pesados: compilar, probar, instalar... Lo demás sigue.",
+    "The agents start nothing new until it goes down. What is running goes on.": "Los agentes no empiezan nada nuevo hasta que baje. Lo que está en marcha sigue.",
+    "The agents start nothing new until you resume.": "Los agentes no empiezan nada nuevo hasta que reanudes.",
+    "Without readings there is no way to know how loaded the PC is.": "Sin lecturas no hay forma de saber lo cargado que va el PC.",
     # Peaks
     "Peaks": "Picos", "Last 3 hours": "Últimas 3 horas", "No data yet": "Aún no hay datos", "No peaks in the last 24 hours": "Ningún pico en las últimas 24 horas",
     "now": "ahora", "{count} s": "{count} s", "{count} min": "{count} min", "yesterday {time}": "ayer {time}", "unknown": "desconocido", "playing {game}": "jugando a {game}",

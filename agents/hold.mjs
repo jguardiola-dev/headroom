@@ -12,12 +12,25 @@ const GIVE_UP_MS = 8 * 60_000
 const CALL_MS = 30_000
 const RANK = { light: 0, normal: 1, heavy: 2 }
 
-/** Nothing says which shell these agents will use: the heavier of both readings. */
+const POWERSHELL = /(^|[\s;|({=])(Get|Set|Select|Where|Format|Out|Stop|Remove|Copy|Move|Rename|New|Test|Invoke|ForEach|Sort|Measure|Write|Start|Add|Clear)-[A-Z][a-z]\w*|\$_\b|\$env:|^\s*\$\w+ ?= /
+const BASH = /\bdo\b[^]*\bdone\b|\bthen\b[^]*\bfi\b|<<-?\s*['"]?\w/
+
+/**
+ * Nothing says which shell these agents will use: the heavier of both readings.
+ * Only what is plainly written for one of them, and is not heavy in the other,
+ * is read as that one alone.
+ */
 export function kindOf(command) {
   const bash = classify(command, 'bash')
   const powershell = classify(command, 'powershell')
+  const heavier = RANK[powershell] > RANK[bash] ? powershell : bash
+  // A program between quotes is only a text for PowerShell.
+  if (heavier === 'heavy' || /(^|[;&|(\n])\s*["']/.test(command)) return heavier
+  const bare = command.replace(/"[^"]*"|'[^']*'/g, '""')
+  const isPowershell = POWERSHELL.test(bare)
+  if (isPowershell === BASH.test(bare)) return heavier
 
-  return RANK[powershell] > RANK[bash] ? powershell : bash
+  return isPowershell ? powershell : bash
 }
 
 /** Whether what it starts goes on after it ends, in either shell. */
@@ -113,7 +126,9 @@ export async function admit(wish, giveUpMs = GIVE_UP_MS) {
               'not run. Do not work around it: tell them it is waiting for them.'
             : `Headroom held this for 8 minutes and did not run it: ${why}. ` +
               'Do not work around it: do lighter work, or tell the user and ' +
-              'try again later.',
+              'try again later. Reading files, and stopping a process (kill, ' +
+              'taskkill, Stop-Process), are never held: if something you started ' +
+              'yourself is still open and no longer needed, close it.',
       }
     }
 
@@ -135,7 +150,7 @@ export function wish(kind, command, { agent, session, call, folder, transcript }
 
   return {
     kind,
-    label: command.slice(0, 160),
+    label: command.slice(0, 400),
     session: text(session, 160) ?? '',
     agent,
     call: text(call, 160),

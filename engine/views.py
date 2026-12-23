@@ -1,11 +1,12 @@
 """What the strip shows: the readings, the peaks and the options."""
+import re
 import time
 import tkinter as tk
 
 import logo
 from limiter import SHARES
 from words import STATES as STATE_WORDS
-from surface import BUTTON, BUTTON_HOVER, INK, INK_2, PAD, RULE, WIDTH
+from surface import BUTTON, BUTTON_HOVER, INK, INK_2, PAD, RULE, SURFACE, WIDTH
 
 AGENT = "|agent"
 # state -> (fill, unfilled track of the same hue)
@@ -48,6 +49,17 @@ NO_HEAT = "No reading, so heat does not hold anything. Open Core Temp, or LibreH
 LANGUAGES = {"auto": "Automatic", "en": "English", "es": "Español"}
 TABS = ("General", "Limits", "Programs")
 CHART_MINUTES = 180
+# What each state means, for whoever wants to know more.
+MEANINGS = {
+    "ok": "Nothing is being held.",
+    "tight": "Only heavy jobs wait: builds, tests, installs... The rest goes on.",
+    "holding": "The agents start nothing new until it goes down. What is running goes on.",
+    "manual": "The agents start nothing new until you resume.",
+    "blind": "Without readings there is no way to know how loaded the PC is.",
+}
+MEMORY = {"ram", "commit"}
+# What a command does before what matters: naming a folder, or going to it.
+PREAMBLE = re.compile(r"""^\s*(?:(?:\w+=(?:"(?:[^"`$]|\$(?!\())*"|'[^']*'|(?:[^\s;&|`"'$]|\$(?!\())+)|\$\w+ ?= ?(?:"(?:[^"`$]|\$(?!\())*"|'[^']*')|cd (?:"(?:[^"`$]|\$(?!\())*"|'[^']*'|(?:[^\s;&|`"'$]|\$(?!\())+))\s*(?:;|&&|\n)\s*)+(?=\S)""")
 
 
 class Views:
@@ -61,6 +73,10 @@ class Views:
         name, is_agent, _ = group.partition(AGENT)
         name = name[:-4] if name.lower().endswith(".exe") else name
         return self.say("{name} (agents)", name=name) if is_agent else name
+
+    def whole(self, text, shown, explained=""):
+        """What to explain of a text: all of it first, if it did not fit."""
+        return "\n\n".join(part for part in (text if shown != text else "", explained) if part) or None
 
     def span(self, seconds):
         return self.say("{count} s", count=round(seconds)) if seconds < 100 else self.say("{count} min", count=round(seconds / 60))
@@ -92,8 +108,8 @@ class Views:
         if self.is_minimized:
             return
         self.sheet.clear()
-        self.sheet.on_move = None
-        {"options": self.draw_options, "peaks": self.draw_peaks}.get(self.page, self.draw_strip)(state)
+        self.sheet.on_move = self.sheet.on_wheel = None
+        {"options": self.draw_options, "peaks": self.draw_peaks, "details": self.draw_details}.get(self.page, self.draw_strip)(state)
         self.sheet.finish()
 
     def summary(self, state):
@@ -125,9 +141,11 @@ class Views:
 
         title, color = STATES[state["status"]]
         s.icon(PAD, 44, state["status"], color)
-        y = s.text(PAD + 22, 43, self.say(title), size=13, weight="bold", width=right - PAD - 22) + 2
+        s.text(right, 43, "›", size=15, color=INK_2, anchor="ne")
+        y = s.text(PAD + 22, 43, self.say(title), size=13, weight="bold", width=right - PAD - 36) + 2
         for reason in self.reasons(state)[:3 if s.height() > 800 else 1]:
             y = s.text(PAD + 22, y, reason, size=11, color=INK_2, width=right - PAD - 22)
+        s.area(PAD - 6, 39, right + 6, y + 3, lambda: self.show_page("details"), tip=self.say("Click to see it all: why, what waits and what to do."), is_under=True)
         y = self.draw_mode(y, state["mode"])
         y = self.draw_alert(y + 8, state) if self.alert else y
         y = s.rule(y + 10)
@@ -242,16 +260,18 @@ class Views:
         for name, proc in rows:
             share = self.limiter.share(name)
             height = 34 if share else 19
+            full = self.program(name)
+            shown = s.clip(full, 12, 108)
             if self.limiter.can_limit(name):
                 tip = ("{count} processes of browsers without a window, opened by an agent. Limiting them does not touch yours."
                        if AGENT in name else "{count} processes. Click: half of the processor's threads. Again: a quarter. Again: no limit.")
                 s.area(PAD - 6, y - 1, right + 6, y + height - 2, lambda name=name: self.cycle(name),
-                       tip=self.say(tip, count=proc.count if proc else 0))
+                       tip=self.whole(full, shown, self.say(tip, count=proc.count if proc else 0)))
             else:
-                s.tip(PAD - 6, y - 1, right + 6, y + height - 2, self.say("It belongs to Windows and is never limited."))
-            s.text(PAD, y, s.clip(self.program(name), 12, 108))
+                s.tip(PAD - 6, y - 1, right + 6, y + height - 2, self.whole(full, shown, self.say("It belongs to Windows and is never limited.")))
+            s.text(PAD, y, shown)
             if proc:
-                memory = f"{proc.ram_mb / 1024:.1f} GB" if proc.ram_mb >= 1000 else f"{proc.ram_mb:.0f} MB"
+                memory = self.memory(proc)
                 s.text(right - 86, y, f"{proc.cpu:.0f}%", anchor="ne")
                 s.text(right - 52, y, f"{proc.gpu:.0f}%", anchor="ne")
                 s.text(right, y, memory, anchor="ne")
@@ -284,11 +304,16 @@ class Views:
         if len(rows) > room:
             room = max(0, int((s.height() - 110 - y) // 35))
         for mark, job, seconds in rows[:room]:
-            if "ran_s" not in job:
+            full = job["label"].strip()
+            shown = s.clip(PREAMBLE.sub("", full), 12, 150)
+            if "ran_s" in job:
+                if shown != full:
+                    s.tip(PAD - 6, y - 1, right + 6, y + 16, full)
+            else:
                 s.area(PAD - 6, y - 1, right + 6, y + 16, lambda job=job: self.change(lambda: self.governor.bring_first(job["ticket"])),
-                       tip=self.say("Click to put this job first in the queue."))
+                       tip=self.whole(full, shown, self.say("Click to put this job first in the queue.")))
             s.text(PAD, y, mark, size=11, color=INK_2)
-            s.text(PAD + 18, y, s.clip(job["label"], 12, 150))
+            s.text(PAD + 18, y, shown)
             s.text(right, y, f"{seconds:.0f}s" if seconds < 100 else f"{seconds / 60:.0f}m", color=INK_2, anchor="ne")
             self.draw_session(y + 16, job)
             y += 35
@@ -313,11 +338,13 @@ class Views:
     def draw_session(self, y, job):
         """The session's name, with the star that puts it first."""
         s, right, is_first = self.sheet, WIDTH - PAD, job["preferred"]
+        full = self.session(job)
+        shown = s.clip(full, 11, right - PAD - 18)
         s.area(PAD - 6, y, right + 6, y + 16,
                lambda: self.change(lambda: self.governor.prefer(job["session"], not is_first)),
-               tip=self.say("Click to give this session priority: its jobs go first until you click again."))
+               tip=self.whole(full, shown, self.say("Click to give this session priority: its jobs go first until you click again.")))
         s.text(PAD, y - 1, "★" if is_first else "☆", color=FILL["near"][0] if is_first else INK_2)
-        s.text(PAD + 18, y, s.clip(self.session(job), 11, right - PAD - 18), size=11, color=INK if is_first else INK_2)
+        s.text(PAD + 18, y, shown, size=11, color=INK if is_first else INK_2)
 
     def session(self, job):
         title = self.title_of(job["session"])
@@ -342,12 +369,10 @@ class Views:
         if self.alert.kind == "gave_up":
             names = list(dict.fromkeys(self.session(job) for job in state["gave_up"]))
             advice = self.say("Tell the agent to carry on in: {name}", name=", ".join(s.clip(one, 11, 150) for one in names[:3]))
-        height = 64 if name else 30
+        height = (64 if name else 30) + 20
         if advice:  # Measured first: the box goes under it.
-            words = s.canvas.create_text(0, 0, text=advice, anchor="nw", width=s.px(right - PAD - 20), font=("Segoe UI", -s.px(11)))
-            height += (s.canvas.bbox(words)[3] - s.canvas.bbox(words)[1]) / s.scale
-            s.canvas.delete(words)
-        s.box(PAD, y, right, y + height, BUTTON)
+            height += s.tall(advice, 11, right - PAD - 20)
+        s.area(PAD, y, right, y + height, lambda: self.show_page("details"), BUTTON)
         s.box(PAD, y, PAD + 3, y + height, FILL["over" if self.alert.kind == "heat" else "near"][0])
         s.text(PAD + 12, y + 7, s.clip(title, 12, right - PAD - 44), weight="bold")
         s.area(right - 26, y + 4, right - 4, y + 26, self.dismiss, BUTTON)
@@ -357,7 +382,82 @@ class Views:
         if name:
             s.area(PAD + 12, y + 32, right - 8, y + 57, lambda: self.limit(name), BUTTON_HOVER)
             s.text((PAD + 12 + right - 8) / 2, y + 44, self.say("Limit {name}", name=s.clip(self.program(name), 12, 140)), anchor="center")
+        s.text(right - 8, y + height - 20, self.say("See it all") + " ›", size=11, anchor="ne")
         return y + height
+
+    # -- everything about what is going on --------------------------------
+
+    def memory(self, proc):
+        return f"{proc.ram_mb / 1024:.1f} GB" if proc.ram_mb >= 1000 else f"{proc.ram_mb:.0f} MB"
+
+    def draw_details(self, state):
+        """What the top of the strip and its alerts say, whole."""
+        s, right, waiting = self.sheet, WIDTH - PAD, state["waiting"]
+        wide = right - PAD
+        end = s.height() - 88 - 38 * bool(self.alert) - 26
+        y = 56 - self.scroll
+        if self.alert:
+            advice = self.say(self.alert.advice) if self.alert.advice else ""
+            if self.alert.kind == "gave_up":
+                advice = self.say("These did not run. Tell the agent to carry on in each conversation:")
+            y = s.text(PAD, y, self.alert_title(state), size=13, weight="bold", color=FILL["over" if self.alert.kind == "heat" else "near"][0], width=wide) + 2
+            y = s.text(PAD, y, advice, width=wide) + 8 if advice else y + 6
+            if self.alert.kind == "gave_up":
+                for job in reversed(state["gave_up"]):
+                    y = self.draw_order(y, job, self.say("{time} ago", time=self.span(job["ago_s"])), job["notes"])
+            y = s.rule(y + 2)
+        title, color = STATES[state["status"]]
+        y = s.text(PAD, y, self.say(title), size=13, weight="bold", color=color, width=wide) + 2
+        for text in [*self.reasons(state), self.say(MEANINGS[state["status"]])]:
+            y = s.text(PAD, y, text, color=INK_2, width=wide) + 1
+        y += 10
+        told = state["notes"] + [note for one in state["gave_up"] for note in one["notes"]]
+        sample = self.latest()
+        if sample and MEMORY & {params.get("metric") for _, params in told}:
+            y = s.text(PAD, y, self.say("Uses the most memory"), weight="bold") + 3
+            procs = {proc.name: proc for proc in [*sample.procs, sample.top.get("ram")] if proc}
+            for proc in sorted(procs.values(), key=lambda proc: -proc.ram_mb)[:4]:
+                s.text(right, y, self.memory(proc), anchor="ne")
+                y = s.text(PAD, y, s.clip(self.program(proc.name), 12, wide - 64)) + 1
+            y += 10
+        if waiting:
+            y = s.text(PAD, y, self.say("Waiting"), weight="bold") + 3
+            for job in waiting:
+                y = self.draw_order(y, job, self.span(job["waited_s"]), [])
+
+        # Over what scrolls, the title and the buttons, each always in its place.
+        s.box(0, 0, WIDTH, 44, SURFACE)
+        s.box(0, end, WIDTH, s.height(), SURFACE)
+        s.text(PAD, 12, self.say("What is going on"), size=14, weight="bold")
+        s.rule(44)
+        most = max(0, y + self.scroll - end)
+
+        def move(by):
+            self.scroll = min(max(0, self.scroll + by), most)
+            self.draw()
+
+        s.on_wheel = move
+        if self.scroll > most:  # What was there has gone.
+            move(0)
+            return
+        if most:
+            is_last = self.scroll >= most - 3  # It varies by the rounding of each redraw.
+            s.area(PAD, end + 2, right, end + 22, lambda: move(-most if is_last else end - 80), tip=self.say("The mouse wheel works too."))
+            s.text(WIDTH / 2, end + 12, self.say("▲ To the top" if is_last else "▼ More"), size=11, color=INK_2, anchor="center")
+        y = end + 26
+        if self.alert:
+            y = s.button(PAD, y, right, self.say("Remove the alert"), self.dismiss)
+        y = s.button(PAD, y, right, self.say("Let the next one through"), self.let_next, color=INK if waiting else INK_2,
+                     tip=self.say("Starts the first job of the queue now, even over the limits." if waiting else "Nothing is queued."))
+        s.button(PAD, y, right, self.say("Done"), lambda: self.show_page(None))
+
+    def draw_order(self, y, job, when, notes):
+        """A job whole: its conversation, the command, and when and why."""
+        s, wide = self.sheet, WIDTH - 2 * PAD
+        why = " · ".join([when, *(self.say(self.templates[key], **params) for key, params in notes[:2])])
+        y = s.text(PAD, y, self.session(job), weight="bold", width=wide)
+        y = s.text(PAD, y, job["label"].strip(), size=11, width=wide)
+        return s.text(PAD, y, why, size=11, color=INK_2, width=wide) + 10
 
     # -- the peaks -------------------------------------------------------
 
@@ -377,7 +477,10 @@ class Views:
             blame = self.program(peak["program"]) if peak["program"] else self.say("unknown")
             if peak.get("game"):
                 blame += " · " + self.say("playing {game}", game=peak["game"])
-            s.text(PAD, y + 16, s.clip(blame, 12, right - PAD), color=INK_2)
+            shown = s.clip(blame, 12, right - PAD)
+            s.text(PAD, y + 16, shown, color=INK_2)
+            if shown != blame:
+                s.tip(PAD, y, right, y + 34, blame)
             y += 36
         s.button(PAD, s.height() - 50, right, self.say("Done"), lambda: self.show_page(None))
 
@@ -523,7 +626,11 @@ class Views:
         agents = self.other_agents
         room = int((s.height() - 60 - y - (44 + 28 * len(agents) if agents else 0)) // 24)
         for name in self.candidates[:max(0, room)]:
-            s.text(PAD, y, s.clip(self.program(name), 12, 118))
+            full = self.program(name)
+            shown = s.clip(full, 12, 118)
+            s.text(PAD, y, shown)
+            if shown != full:
+                s.tip(PAD, y, slow - 46, y + 20, full)
             is_browser = AGENT in name
             for x, key, is_offered in ((slow, "auto_limit", True), (game, "games", not is_browser)):
                 if not is_offered:

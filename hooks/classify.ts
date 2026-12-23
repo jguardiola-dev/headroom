@@ -37,8 +37,29 @@ const LIGHT = set(
     'foreach-object sort-object measure-object group-object write-output write-host test-path ' +
     'resolve-path split-path join-path set-location start-sleep new-object ' +
     '? % select sort measure ft fl gci gc gps sls ' +
-    'findstr exit break continue wait read tree seq tee push-location pop-location',
+    'findstr exit break continue wait read tree seq tee push-location pop-location ' +
+    // A request, which is also how programs are asked to close, and small changes to files.
+    'curl wget invoke-webrequest invoke-restmethod iwr irm cp mv rm rmdir ln chmod sed ' +
+    'copy-item move-item remove-item rename-item new-item set-content add-content clear-content ' +
+    'copy move ren del erase rd ri ni cpi mi rni',
 )
+
+/** With a whole folder, or many files at once, these keep the disk busy. */
+const CHANGES = set('cp mv rm rmdir ln chmod copy-item move-item remove-item copy move del erase rd ri cpi mi')
+const WHOLE_FOLDER = {
+  bash: /^(-[a-z]*[ra][a-z]*|--recursive|--archive|\/\/?s)$/i,
+  powershell: /^(-r[a-z]*(:(?!\$false).*)?|\/\/?s)$/i,
+}
+const WHOLE_SITE = /^(-[a-zA-Z]*[rm][a-zA-Z]*|--recursive|--mirror)$/
+const IN_PLACE = /^(-[a-z]*i|--in-place)/i
+
+/** Whether it changes files, or may: a shell of its own can run anything. */
+function isChange(words: Word[]): boolean {
+  const name = baseName(words[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '')
+  if (name === 'sed') return words.some(word => !word.quoted && IN_PLACE.test(word.text))
+
+  return CHANGES.has(name) || /^(ba|z)?sh$|^pwsh$|^powershell$|^cmd$/.test(name)
+}
 
 const LIGHT_CMDLET = /^(get|select|where|format|out|convertto|convertfrom)-/
 
@@ -391,7 +412,8 @@ function classifyFind(args: Word[]): Kind {
     if (!/^-(exec|ok)(dir)?$/.test(text)) continue
     let end = i + 1
     while (end < args.length && args[end].text !== ';' && args[end].text !== '+') end += 1
-    kinds.push(classifyWords(args.slice(i + 1, end), 'bash', false))
+    const run = args.slice(i + 1, end)
+    kinds.push(isChange(run) ? 'normal' : 'light', classifyWords(run, 'bash', false))
     i = end
   }
 
@@ -410,6 +432,9 @@ function classifyInline(name: string, args: Word[]): Kind | null {
     isPosix || rest.length === 1
       ? rest[0].text
       : rest.map(arg => (arg.quoted ? `"${arg.text}"` : arg.text)).join(' ')
+
+  // What a substitution gives is run, and nothing here can tell what it is.
+  if (/^\s*(\(\)|\$(\w*\s*$|[^\w:{?]))/.test(script)) return 'normal'
 
   // What `cmd /c` carries starts with a program, quoted or not, never an expression.
   return classifyScript(script, isPosix ? 'bash' : 'powershell', name === 'cmd')
@@ -460,7 +485,9 @@ function classifyProgram(program: Word, args: Word[], shell: Shell): Kind {
   if (name === 'find') return classifyFind(args)
   if (name === 'awk' && args.some(arg => /\bsystem\s*\(/.test(arg.text))) return 'normal'
   if (name === 'wsl') return /^(--shutdown|--terminate|-t)$/.test(args[0]?.text ?? '') ? 'light' : 'normal'
-  if (name === 'sed' || name === 'awk') return has(/^(-[a-z]*i|--in-place)/i) ? 'normal' : 'light'
+  if (name === 'awk') return has(IN_PLACE) ? 'normal' : 'light'
+  if (!isOwn && CHANGES.has(name) && has(WHOLE_FOLDER[shell])) return 'normal'
+  if (name === 'wget' && has(WHOLE_SITE)) return 'normal'
   if (!isOwn && (LIGHT.has(name) || (shell === 'powershell' && LIGHT_CMDLET.test(name)))) return 'light'
   if (name === 'node') {
     if (has(/^--test$/)) return 'heavy'
@@ -534,6 +561,7 @@ function classifyStart(args: Word[]): Kind {
 /** The load of one segment: finds its command word behind keywords and wrappers. */
 function classifyWords(words: Word[], shell: Shell, called: boolean): Kind {
   let at = 0
+  let isMany = false
 
   if (shell === 'powershell' && !called) {
     const first = words[0]
@@ -549,8 +577,8 @@ function classifyWords(words: Word[], shell: Shell, called: boolean): Kind {
       return classifyWords([{ ...first, text: glued[1] }, ...words.slice(1)], shell, false)
     }
     if (/::start$/i.test(first.text)) return 'normal'
-    // An expression, not a command. A digit counts only as a number: `7z` runs.
-    if (first.quotedStart || /^[$[@({]|^[+-]?\d[\d.]*([kmgt]b)?$/i.test(first.text)) return 'light'
+    // An expression, not a command. A digit counts only as a number, or a sum: `7z` runs.
+    if (first.quotedStart || /^[$[@({]|^[+-]?\d[\d.]*([kmgt]b)?([-+*\/%,]([\d$([@].*)?)?$/i.test(first.text)) return 'light'
     if (START_PROCESS.has(first.text.toLowerCase())) return classifyStart(words.slice(1))
     if (PS_KEYWORDS.has(first.text.toLowerCase())) return 'light'
     if (/^(return|throw)$/i.test(first.text)) return classifyWords(words.slice(1), shell, false)
@@ -573,6 +601,7 @@ function classifyWords(words: Word[], shell: Shell, called: boolean): Kind {
     const name = baseName(text).toLowerCase().replace(/\.exe$/, '')
     if (!Object.hasOwn(WRAPPERS, name)) break
     at += 1
+    if (name === 'xargs') isMany = true
     // `command -v x` only looks x up.
     if (name === 'command' && /^-[vV]$/.test(words[at]?.text ?? '')) return 'light'
     while (at < words.length) {
@@ -590,7 +619,9 @@ function classifyWords(words: Word[], shell: Shell, called: boolean): Kind {
   // What a block or a group runs is classed as segments of its own.
   if (!program.quoted && (program.text === '()' || program.text === '{}')) return 'light'
 
-  return classifyProgram(program, words.slice(at + 1), shell)
+  const kind = classifyProgram(program, words.slice(at + 1), shell)
+
+  return isMany && isChange(words.slice(at)) ? heaviest(['normal', kind]) : kind
 }
 
 /** How much a shell command is likely to load the PC. */
@@ -627,7 +658,9 @@ function classifyScript(command: string, shell: Shell, isCalled: boolean): Kind 
   const scan = scanScript(command, shell)
   if (isCalled && scan.segments[0]) scan.segments[0].called = true
   const kinds = scan.segments.map(({ words, called }) => classifyWords(words, shell, called))
-  if (scan.unbalanced) kinds.push('normal')
+  if (scan.unbalanced || /scriptblock\]::create/i.test(command)) kinds.push('normal')
+  const isRecursive = scan.segments.some(({ words }) => words.some(word => !word.quoted && /^-r(ec[a-z]*)?(:(?!\$false).*)?$/i.test(word.text)))
+  if (shell === 'powershell' && isRecursive && scan.segments.some(({ words }) => CHANGES.has(words[0]?.text.toLowerCase() ?? ''))) kinds.push('normal')
 
   return heaviest(kinds)
 }

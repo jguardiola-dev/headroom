@@ -256,3 +256,22 @@ test('opencode: light commands and other tools are not held', async () => {
 
   assert.deepEqual(sent, [])
 })
+
+test('reads a command in the shell it is written for', async () => {
+  const { kindOf } = await import('./hold.mjs')
+  const kinds = {
+    'for P in 7801 7802; do curl -s http://127.0.0.1:$P/exit; done': 'light',
+    'Get-Process node | Stop-Process': 'light',
+    'Remove-Item -Path a.txt -Force': 'light',
+    'Get-Content a.txt; npm ci': 'heavy',
+    'for f in a b; do npm ci; done': 'heavy',
+    'echo Get-Process && npm ci': 'heavy',
+    'python a.py': 'normal',
+    '"C:/t/ffmpeg.exe" -i a.mp4 b.mp4; powershell -c "Get-Process ffmpeg | Stop-Process"': 'heavy',
+    '"$HOME/bin/ffmpeg" -i a.mp4 b.mp4 | grep " Out-File"': 'heavy',
+    '"C:/n/npm.cmd" run build && git commit -m "fix: Set-Cookie header"': 'heavy',
+    '! npm test && echo " Set-Cookie"': 'heavy',
+    'Get-Process; "C:/t/tool.exe" --go': 'normal',
+  }
+  for (const [command, kind] of Object.entries(kinds)) assert.equal(kindOf(command), kind, command)
+})
