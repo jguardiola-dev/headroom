@@ -16,6 +16,38 @@ NAMES = {
 }
 
 NORMAL_STAGGER_S = 1.0
+MAX_LEASE_S = 900
+MAX_AWAY_HEAVY = 8
+# The game fills the graphics card itself, so holding agent work would not help.
+GAME_IGNORED = ("gpu", "vram")
+# A session seen this recently can be given priority even with nothing queued.
+RECENT_S = 3600
+# What a session with priority gains over the others: more, and they would never get a turn.
+HEAD_START_S = 180
+# Readings that stay between the two marks this long are how the PC is, not a peak.
+SETTLED_S = 120
+# The clock runs on while the PC sleeps: longer than this between two looks, it slept.
+SLEPT_S = 30
+MOST_KEPT = 50
+
+# Why work waits. The panel translates by key; the English is what hooks see.
+REASONS = {
+    "paused": "paused by you",
+    "blind_hold": "sensor readings stopped",
+    "no_data": "no sensor data",
+    "releasing": "releasing the queue one at a time",
+    "running_one": "{count} heavy job already running",
+    "running_many": "{count} heavy jobs already running",
+    "settling": "letting the last job settle",
+    "behind": "waiting behind an earlier heavy job",
+    "limit": "{name} {value}{unit} (limit {limit}{unit})",
+    "headroom": "waiting for headroom: {name} {value}{unit} (needs {need}{unit})",
+    "steady": "waiting for headroom: steady for {seconds} s more",
+}
+
+
+def text(key, params):
+    return REASONS[key].format(**params)
 
 
 @dataclass
@@ -30,6 +62,10 @@ class _Ticket:
     renewed: float = None
     held: bool = False
     forced: bool = False
+    agent: str = ""
+    call: str = None
+    lease_s: float = None  # None: the configured lease
+    first: int = 0  # above 0: brought first, the latest highest
 
 
 def _unit(name):
@@ -51,10 +87,47 @@ class Governor:
         self._draining = False
         self._last_normal_grant = None
         self._last_heavy_grant = None
+        self._game = None
+        self._game_open = False
+        self._last_over = None  # when a reading was last at its limit
+        self._last_busy = None  # when a heavy job was last running
+        self._last_tick = None
+        self._away = False
+        self._brought = 0
+        self.preferred = set()
+        self.gave_up = {}  # ticket -> what was refused after waiting too long, until its session gets going
+        self._sessions = {}  # session -> (agent, when it last asked), oldest first
         # Insertion order is queue order.
         self._tickets = {}
         self.granted_total = 0
         self.held_total = 0
+
+    # -- mode
+
+    def set_mode(self, game, away, is_open=False):
+        """game: its name while it is played, or None. is_open: one is still there, though not in use.
+        The next observe() judges holding by the new marks."""
+        self._game = game
+        self._game_open = is_open or game is not None
+        self._away = bool(away) and game is None
+
+    def _ignored(self, name):
+        return self._game_open and name in GAME_IGNORED
+
+    def _marks(self, name):
+        """(pause, resume) in force for a reading."""
+        limit = self.limits[name]
+        if self._game is not None and name == "gpu_temp":
+            top = limit.get("max", limit["pause"])
+            return top, top - 4
+        return limit["pause"], limit["resume"]
+
+    def _max_heavy(self):
+        if self._game is not None:
+            return min(1, self.cfg["max_heavy"])
+        if self._away:
+            return min(MAX_AWAY_HEAVY, self.cfg["max_heavy"] * 2)
+        return self.cfg["max_heavy"]
 
     # -- readings
 
@@ -85,9 +158,9 @@ class Governor:
 
         if self._over_pause():
             self._holding = True
-            self._calm_since = None
+            self._calm_since, self._last_over = None, t
         elif self._holding:
-            if self._above_resume():
+            if self._above_resume() and t - self._last_over < SETTLED_S:
                 self._calm_since = None
                 return
             if self._calm_since is None:
@@ -98,10 +171,12 @@ class Governor:
                 self._start_drain()
 
     def _over_pause(self):
-        return [n for n, a in self._avgs.items() if a is not None and a >= self.limits[n]["pause"]]
+        return [n for n, a in self._avgs.items()
+                if a is not None and not self._ignored(n) and a >= self._marks(n)[0]]
 
     def _above_resume(self):
-        return [n for n, a in self._avgs.items() if a is not None and a > self.limits[n]["resume"]]
+        return [n for n, a in self._avgs.items()
+                if a is not None and not self._ignored(n) and a > self._marks(n)[1]]
 
     def _blind(self, t):
         return self._last_t is None or t - self._last_t > self.cfg["stale_s"]
@@ -113,16 +188,26 @@ class Governor:
 
     # -- tickets
 
-    def request(self, kind, label, session, t):
+    def request(self, kind, label, session, t, agent="", call=None, lease_s=None):
         if kind not in ("normal", "heavy"):
             raise ValueError("kind must be 'normal' or 'heavy'")
-        ticket = _Ticket(uuid.uuid4().hex, kind, label, session, created=t, polled=t)
+        if lease_s is not None:
+            lease_s = min(lease_s, MAX_LEASE_S) if lease_s > 0 else None
+        ticket = _Ticket(uuid.uuid4().hex, kind, label, session, created=t, polled=t,
+                         agent=agent, call=call, lease_s=lease_s)
         self._tickets[ticket.id] = ticket
+        if session:
+            self._sessions.pop(session, None)
+            self._sessions[session] = agent, t
+            if len(self._sessions) > MOST_KEPT:
+                del self._sessions[next(iter(self._sessions))]
         return ticket.id
 
     def poll(self, ticket, t):
         blind = self._blind(t)
         item = self._tickets.get(ticket)
+        # A game or a pause outlasts the usual wait: it is worth being patient.
+        patient = self._manual or self._game is not None
         if item is None:
             return {"status": "unknown", "position": None, "reasons": [], "blind": blind}
         item.polled = t
@@ -134,7 +219,9 @@ class Governor:
                     self.held_total += 1
                 queue = [w.id for w in self._waiting(item.kind)]
                 position = queue.index(item.id) + 1 if item.id in queue else None
-                return {"status": "queued", "position": position, "reasons": reasons, "blind": blind}
+                return {"status": "queued", "position": position,
+                        "reasons": [text(*r) for r in reasons], "blind": blind,
+                        "notes": [[key, params] for key, params in reasons], "patient": patient}
             self._grant(item, t)
         return {"status": "granted", "position": None, "reasons": [], "blind": blind}
 
@@ -143,10 +230,10 @@ class Governor:
         if item.forced:
             return []
         if self._manual:
-            return ["paused by you"]
+            return [("paused", {})]
         blind = self._blind(t)
         if self._blind_holding(t):
-            return ["sensor readings stopped"]
+            return [("blind_hold", {})]
         if self._holding and not blind:
             return self._hold_reasons(t)
         if item.kind == "normal":
@@ -155,37 +242,51 @@ class Governor:
             first = self._waiting("normal")[0]
             spaced = (self._last_normal_grant is None
                       or t - self._last_normal_grant >= NORMAL_STAGGER_S)
-            return [] if first is item and spaced else ["releasing the queue one at a time"]
+            return [] if first is item and spaced else [("releasing", {})]
 
         reasons = []
         # Stale readings say nothing about headroom; the job limits still apply.
         above = [] if blind else self._above_resume()
-        if above:
-            reasons.extend(self._headroom_reason(n) for n in above)
         running = len(self._running())
-        if running >= self.cfg["max_heavy"]:
-            noun = "job" if running == 1 else "jobs"
-            reasons.append(f"{running} heavy {noun} already running")
+        if running:
+            self._last_busy = t
+        since = max(item.created, self._last_busy or item.created, self._last_over or item.created)
+        # With memory settled at 80 % no job would ever start: one at a time may.
+        if above and (running or t - since < SETTLED_S):
+            reasons.extend(self._headroom_reason(n) for n in above)
+        if running >= self._max_heavy():
+            key = "running_one" if running == 1 else "running_many"
+            reasons.append((key, {"count": running}))
         if (self._last_heavy_grant is not None
                 and t - self._last_heavy_grant < self.cfg["settle_s"]):
-            reasons.append("letting the last job settle")
+            reasons.append(("settling", {}))
         if not reasons and self._waiting("heavy")[0] is not item:
-            reasons.append("waiting behind an earlier heavy job")
+            reasons.append(("behind", {}))
         return reasons
 
     def _grant(self, item, t):
         item.granted = item.renewed = t
         self.granted_total += 1
+        for ticket, refused in list(self.gave_up.items()):
+            if refused["session"] == item.session and item.kind in (refused["kind"], "heavy"):
+                del self.gave_up[ticket]
         if item.kind == "heavy":
             self._last_heavy_grant = t
         else:
             self._last_normal_grant = t
             self._end_drain_if_empty()
 
+    def _place(self, item):
+        """Sorting key of the line; the sort keeps arrival order within a group."""
+        if item.first:
+            return 0, -item.first
+        return 1, item.created - (HEAD_START_S if item.session in self.preferred else 0)
+
     def _waiting(self, kind=None):
         # Forced tickets have left the line: they must not block the ones behind.
-        return [i for i in self._tickets.values()
-                if i.granted is None and not i.forced and (kind is None or i.kind == kind)]
+        return sorted((i for i in self._tickets.values()
+                       if i.granted is None and not i.forced and (kind is None or i.kind == kind)),
+                      key=self._place)
 
     def _running(self):
         return [i for i in self._tickets.values() if i.kind == "heavy" and i.granted is not None]
@@ -204,12 +305,52 @@ class Governor:
     def cancel(self, ticket, t):
         self.release(ticket, t)
 
+    def give_up(self, ticket, t):
+        """Its agent has stopped waiting and will not run it: the user may have to tell it to go on."""
+        item = self._tickets.get(ticket)
+        if item is not None and item.granted is None:
+            self.gave_up[ticket] = {"session": item.session, "agent": item.agent, "label": item.label, "kind": item.kind}
+            if len(self.gave_up) > MOST_KEPT:
+                del self.gave_up[next(iter(self.gave_up))]
+        self.release(ticket, t)
+
+    def release_call(self, session, call, t):
+        if not call:
+            return
+        for item in list(self._tickets.values()):
+            if item.session == session and item.call == call:
+                self.release(item.id, t)
+
+    def bring_first(self, ticket):
+        item = self._tickets.get(ticket)
+        if item is not None and item.granted is None:
+            self._brought += 1
+            item.first = self._brought
+
+    def prefer(self, session, on):
+        if on:
+            self.preferred.add(session)
+        else:
+            self.preferred.discard(session)
+
     def renew(self, ticket, t):
         item = self._tickets.get(ticket)
         if item is None or item.granted is None:
             return False
         item.renewed = t
         return True
+
+    def adopt(self, kind, label, session, t, agent=""):
+        """One that is running already, let through by an engine that is no more."""
+        ticket = self.request(kind, label, session, t, agent=agent)
+        self._tickets[ticket].granted = self._tickets[ticket].renewed = t
+        return ticket
+
+    def hurry(self, ticket, t):
+        """Whoever waited for it has gone: it is soon forgotten unless they come back."""
+        item = self._tickets.get(ticket)
+        if item is not None and item.granted is None:
+            item.polled = min(item.polled, t - self.cfg["ticket_idle_s"] + 10)
 
     def set_manual_hold(self, on):
         was_on, self._manual = self._manual, bool(on)
@@ -223,13 +364,22 @@ class Governor:
             self._end_drain_if_empty()
 
     def tick(self, t):
+        slept = 0 if self._last_tick is None else t - self._last_tick
+        self._last_tick = t
+        if slept > SLEPT_S:  # Nobody could give a sign of life: the time does not count.
+            if self._last_t is not None:  # Nor were there readings: they are about to come.
+                self._last_t = min(t, self._last_t + slept)
+            for item in self._tickets.values():
+                item.created, item.polled = min(t, item.created + slept), min(t, item.polled + slept)
+                if item.granted is not None:
+                    item.granted, item.renewed = min(t, item.granted + slept), min(t, item.renewed + slept)
         expired = []
         for item in self._tickets.values():
             if item.granted is None:
                 if t - item.polled > self.cfg["ticket_idle_s"]:
                     expired.append(item.id)
             # Normal grants are forgotten on the same clock so they do not pile up.
-            elif t - item.renewed > self.cfg["lease_idle_s"]:
+            elif t - item.renewed > (self.cfg["lease_idle_s"] if item.lease_s is None else item.lease_s):
                 expired.append(item.id)
         for ticket in expired:
             del self._tickets[ticket]
@@ -237,16 +387,18 @@ class Governor:
 
     # -- description
 
+    def _reading_reason(self, key, name, value, mark, amount):
+        return key, {"metric": name, "name": NAMES.get(name, name), "unit": _unit(name),
+                     "value": value, mark: amount}
+
     def _limit_reason(self, name):
-        unit = _unit(name)
-        return (f"{NAMES.get(name, name)} {self._avgs[name]:.0f}{unit} "
-                f"(limit {self.limits[name]['pause']}{unit})")
+        return self._reading_reason("limit", name, f"{self._avgs[name]:.0f}",
+                                    "limit", self._marks(name)[0])
 
     def _headroom_reason(self, name):
-        unit = _unit(name)
         # Rounded up so a value just above the mark never reads as equal to it.
-        return (f"waiting for headroom: {NAMES.get(name, name)} {math.ceil(self._avgs[name])}{unit} "
-                f"(needs {self.limits[name]['resume']}{unit})")
+        return self._reading_reason("headroom", name, math.ceil(self._avgs[name]),
+                                    "need", self._marks(name)[1])
 
     def _hold_reasons(self, t):
         over = self._over_pause()
@@ -258,41 +410,55 @@ class Governor:
         left = self.cfg["resume_hold_s"]
         if self._calm_since is not None:
             left -= t - self._calm_since
-        return [f"waiting for headroom: steady for {max(1, math.ceil(left))} s more"]
+        return [("steady", {"seconds": max(1, math.ceil(left))})]
 
     def snapshot(self, t):
         blind = self._blind(t)
         if self._manual:
-            status, reasons = "manual", ["paused by you"]
+            status, reasons = "manual", [("paused", {})]
         elif self._blind_holding(t):
-            status, reasons = "holding", ["sensor readings stopped"]
+            status, reasons = "holding", [("blind_hold", {})]
         elif blind:
-            status, reasons = "blind", ["no sensor data"]
+            status, reasons = "blind", [("no_data", {})]
         elif self._holding:
             status, reasons = "holding", self._hold_reasons(t)
         elif self._waiting("heavy") and self._above_resume():
             status = "tight"
             reasons = [self._headroom_reason(n) for n in self._above_resume()]
+        elif self._waiting("heavy") and self._blockers(self._waiting("heavy")[0], t):
+            status, reasons = "tight", self._blockers(self._waiting("heavy")[0], t)
         else:
             status, reasons = "ok", []
 
         metrics = {}
-        for name, limit in self.limits.items():
+        for name in self.limits:
             avg = None if blind else self._avgs[name]
+            pause, resume = self._marks(name)
+            ignored = self._ignored(name)
             metrics[name] = {
                 "value": None if blind else self._values[name],
                 "avg": avg,
-                "pause": limit["pause"],
-                "resume": limit["resume"],
-                "over": avg is not None and avg >= limit["pause"],
+                "pause": pause,
+                "resume": resume,
+                "over": not ignored and avg is not None and avg >= pause,
+                "ignored": ignored,
             }
 
-        waiting = [{"ticket": i.id, "kind": i.kind, "label": i.label, "session": i.session,
-                    "waited_s": max(0.0, t - i.created)}
-                   for i in self._tickets.values() if i.granted is None]
-        running = [{"ticket": i.id, "label": i.label, "session": i.session,
-                    "ran_s": max(0.0, t - i.granted)}
-                   for i in self._running()]
-        return {"status": status, "reasons": reasons, "metrics": metrics, "waiting": waiting,
-                "running": running, "granted_total": self.granted_total,
-                "held_total": self.held_total}
+        def who(i):
+            return {"ticket": i.id, "label": i.label, "session": i.session, "agent": i.agent,
+                    "first": i.first > 0, "preferred": i.session in self.preferred}
+
+        # Unlike _waiting(), this still lists those let through but not yet told.
+        line = sorted((i for i in self._tickets.values() if i.granted is None), key=self._place)
+        waiting = [{**who(i), "kind": i.kind, "waited_s": max(0.0, t - i.created)} for i in line]
+        running = [{**who(i), "ran_s": max(0.0, t - i.granted)} for i in self._running()]
+        busy = {i.session for i in self._tickets.values()}
+        idle = [{"session": session, "agent": agent, "preferred": session in self.preferred}
+                for session, (agent, seen) in reversed(self._sessions.items())
+                if session not in busy and (t - seen <= RECENT_S or session in self.preferred)]
+        return {"status": status, "reasons": [text(*r) for r in reasons],
+                "notes": [[key, params] for key, params in reasons], "metrics": metrics,
+                "waiting": waiting, "running": running, "granted_total": self.granted_total,
+                "held_total": self.held_total, "mode": {"game": self._game, "away": self._away},
+                "max_heavy": self._max_heavy(), "preferred": sorted(self.preferred),
+                "idle_sessions": idle, "gave_up": list(self.gave_up.values())}

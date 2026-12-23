@@ -12,6 +12,8 @@ type Scan = {
   segments: Segment[]
   heredocs: { tag: string; stripTabs: boolean; isLiteral: boolean }[]
   unbalanced: boolean
+  // A command was sent to the background with `&`.
+  isDetached: boolean
   depth: number
 }
 
@@ -34,7 +36,8 @@ const LIGHT = set(
     'kill pkill killall pgrep pidof taskkill tskill stop-process stop-job stop-service spps kill-port ' +
     'foreach-object sort-object measure-object group-object write-output write-host test-path ' +
     'resolve-path split-path join-path set-location start-sleep new-object ' +
-    '? % select sort measure ft fl gci gc gps sls',
+    '? % select sort measure ft fl gci gc gps sls ' +
+    'findstr exit break continue wait read tree seq tee push-location pop-location',
 )
 
 const LIGHT_CMDLET = /^(get|select|where|format|out|convertto|convertfrom)-/
@@ -43,15 +46,16 @@ const HEAVY = set(
   'npx tsc vite webpack rollup esbuild jest vitest playwright cypress pytest unittest tox nox conda ' +
     'poetry uv cargo rustc gradle gradlew mvn mvnw javac msbuild cmake make ninja clang gcc g++ cl ' +
     'ffmpeg blender handbrakecli magick ollama whisper 7z robocopy winget choco compress-archive ' +
-    'expand-archive',
+    'expand-archive bunx pnpx pyinstaller nuitka torchrun',
 )
 
 /** Subcommands that make a tool heavy, and the options whose value precedes them. */
 const HEAVY_SUBCOMMANDS = new Map<string, { subs: Set<string>; valued: Set<string> }>()
 
 for (const [tools, subs, valued] of [
-  ['npm pnpm yarn bun', 'ci i install add test t build run exec dlx start', '--prefix --filter --cwd --workspace -C -F -w'],
+  ['npm pnpm yarn bun', 'ci i install add test t build run exec dlx x start', '--prefix --filter --cwd --workspace -C -F -w'],
   ['pip pip3', 'install wheel download', '--python --proxy'],
+  ['next turbo nx ng astro nuxt gatsby expo', 'build test run export run-many affected', ''],
   ['go', 'build test install run', '-C'],
   ['dotnet', 'build test publish run restore pack', ''],
 ]) {
@@ -62,14 +66,28 @@ for (const [tools, subs, valued] of [
 
 const GIT_LIGHT = set(
   'status log diff show branch rev-parse remote config ls-files ls-tree blame describe tag add ' +
-    'restore reset checkout switch stash',
+    'restore reset checkout switch stash grep reflog shortlog rev-list cat-file for-each-ref',
 )
 const GIT_HEAVY = set('clone gc fsck lfs')
 const GIT_VALUED = set('-C -c --git-dir --work-tree --namespace')
 
-const DOCKER_LIGHT = set('ps stop kill rm logs images inspect')
+const DOCKER_LIGHT = set('ps ls stop kill rm pause logs images inspect')
+const COMPOSE_LIGHT = set('down stop kill rm pause ps ls logs')
 const DOCKER_HEAVY = set('build run pull')
 const DOCKER_VALUED = set('-H --host --context -f --file -p --project-name --profile --env-file')
+
+/** What the heavy tools do that costs nothing, or that gives memory back. */
+const RELIEF: Record<string, Set<string>> = {
+  ollama: set('stop ps list ls show'),
+  gradle: set('--stop --status'),
+  gradlew: set('--stop --status'),
+  conda: set('activate deactivate list info'),
+  winget: set('list search show'),
+  choco: set('list search info'),
+  pm2: set('stop kill delete list ls status logs'),
+  sc: set('stop query queryex'),
+  net: set('stop'),
+}
 
 /** Programs that run another one, and their options that take a value. */
 const WRAPPERS: Record<string, Set<string>> = {
@@ -83,14 +101,18 @@ const WRAPPERS: Record<string, Set<string>> = {
   timeout: set('-k -s'),
   xargs: set('-I -n -P -L -d -E -s -a'),
   start: set(''),
+  corepack: set(''),
+  'cross-env': set(''),
+  winpty: set(''),
+  stdbuf: set('-i -o -e'),
 }
 
 /** Tools whose argument may be another program: `yarn jest`, `npx kill-port`. */
-const RUNNERS = set('npx yarn pnpm bun')
+const RUNNERS = set('npx bunx pnpx yarn pnpm bun')
 
 const BASH_PREFIXES = set('do then else elif if while until ! {')
 const BASH_CLOSERS = set('for done fi esac }')
-const PS_KEYWORDS = set('foreach if elseif else while')
+const PS_KEYWORDS = set('foreach if elseif else while try catch finally do switch function param')
 
 const INTERPRETERS = set('python python3 py node deno bun ts-node tsx bash sh zsh pwsh powershell')
 const LONG_SCRIPT = /^(train|finetune|benchmark|stress)[^/\\]*\.(py|js|mjs|ts|ps1|sh)$/i
@@ -237,6 +259,12 @@ function scanCommands(scan: Scan, from: number, closer: string): number {
       if (end === -1) scan.unbalanced = true
       add('', true)
       at = end === -1 ? text.length : end + 3
+    } else if (isBash && char === '$' && after === "'") {
+      // In `$'...'` a backslash keeps a quote inside.
+      const quoted = /^\$'((?:[^'\\]|\\[^])*)'/.exec(text.slice(at))
+      if (!quoted) scan.unbalanced = true
+      add(quoted ? quoted[1] : '', true)
+      at = quoted ? at + quoted[0].length : text.length
     } else if (char === "'") {
       const end = text.indexOf("'", at + 1)
       if (end === -1) scan.unbalanced = true
@@ -295,7 +323,18 @@ function scanCommands(scan: Scan, from: number, closer: string): number {
       endSegment()
       called = true
       at += 1
-    } else if (char === ';' || char === '|' || char === '&' || char === ')' || (!isBash && char === '}')) {
+      if (/^\s*$/.test(text.slice(at))) scan.isDetached = true
+    } else if (isBash && char === '|' && after === '&') {
+      endSegment()
+      at += 2
+    } else if (isBash && char === '&') {
+      // With nothing before it, it is PowerShell's call operator read as bash.
+      // Inside `((...))` or `[[...]]` it is not a separator either.
+      const isTest = /(\(\(|\[\[)(?:(?!\)\)|\]\])[^])*$/.test(text.slice(0, at))
+      if ((word || words.length > 0) && !isTest) scan.isDetached = true
+      endSegment()
+      at += 1
+    } else if (char === ';' || char === '|' || char === ')' || (!isBash && char === '}')) {
       endSegment()
       at += 1
     } else {
@@ -326,10 +365,16 @@ function subcommand(args: Word[], valued: Set<string>): { name: string; rest: Wo
 function classifyDocker(args: Word[], isCompose: boolean): Kind {
   const { name, rest } = subcommand(args, DOCKER_VALUED)
   if (!isCompose && name === 'compose') return classifyDocker(rest, true)
+  if (!isCompose && (name === 'container' || name === 'buildx')) return classifyDocker(rest, false)
+  if (name === 'exec') {
+    const at = rest.findIndex(arg => !arg.text.startsWith('-'))
+
+    return at === -1 ? 'normal' : heaviest(['normal', classifyWords(rest.slice(at + 1), 'bash', false)])
+  }
   if (isCompose) {
     if (name === 'up' || name === 'build' || name === 'run') return 'heavy'
 
-    return name === 'down' || name === 'stop' || name === 'ps' || name === 'logs' ? 'light' : 'normal'
+    return COMPOSE_LIGHT.has(name) ? 'light' : 'normal'
   }
   if (DOCKER_HEAVY.has(name)) return 'heavy'
 
@@ -382,6 +427,14 @@ function classifyProgram(program: Word, args: Word[], shell: Shell): Kind {
     (file.length < program.text.length && !/^([\\/]|[a-z]:)/i.test(program.text))
 
   if (args.length === 1 && has(/^(--version|--help|-h)$/)) return 'light'
+  if (Object.hasOwn(RELIEF, name) && RELIEF[name].has(args[0]?.text.toLowerCase() ?? '')) return 'light'
+  if (name === 'eval' || name === 'iex' || name === 'invoke-expression') {
+    const inner = classifyScript(args.map(arg => arg.text).join(' '), name === 'eval' ? 'bash' : 'powershell', false)
+
+    // It may be the value of a variable, which nothing here can tell.
+    return heaviest(['normal', inner])
+  }
+  if (name === 'invoke-cimmethod') return args.some(arg => /^terminate$/i.test(arg.text)) ? 'light' : 'normal'
   if (LONG_SCRIPT.test(file)) return 'heavy'
 
   if (name === 'bash' || name === 'sh' || name === 'zsh' || name === 'pwsh' || name === 'powershell' || name === 'cmd') {
@@ -390,6 +443,7 @@ function classifyProgram(program: Word, args: Word[], shell: Shell): Kind {
   }
   if (/^(python|py)[\d.]*$/.test(name)) {
     for (let i = 0; i < args.length; i += 1) {
+      if (args[i].text === '-m' && args[i + 1]?.text === 'build') return 'heavy'
       if (args[i].text === '-m' && args[i + 1]) return classifyProgram(args[i + 1], args.slice(i + 2), shell)
       if (args[i].text === '-W' || args[i].text === '-X') i += 1
       else if (!args[i].text.startsWith('-')) break
@@ -405,10 +459,18 @@ function classifyProgram(program: Word, args: Word[], shell: Shell): Kind {
   if (name === 'docker-compose' || name === 'podman-compose') return classifyDocker(args, true)
   if (name === 'find') return classifyFind(args)
   if (name === 'awk' && args.some(arg => /\bsystem\s*\(/.test(arg.text))) return 'normal'
-  if (name === 'net') return subcommand(args, set('')).name === 'stop' ? 'light' : 'normal'
   if (name === 'wsl') return /^(--shutdown|--terminate|-t)$/.test(args[0]?.text ?? '') ? 'light' : 'normal'
   if (name === 'sed' || name === 'awk') return has(/^(-[a-z]*i|--in-place)/i) ? 'normal' : 'light'
   if (!isOwn && (LIGHT.has(name) || (shell === 'powershell' && LIGHT_CMDLET.test(name)))) return 'light'
+  if (name === 'node') {
+    if (has(/^--test$/)) return 'heavy'
+    const at = args.findIndex(arg => !arg.text.startsWith('-'))
+    const tool = /node_modules[\\/](?:\.bin[\\/]|@[^\\/]+[\\/])?([\w.-]+)/.exec(args[at]?.text ?? '')
+    if (tool) return heaviest(['normal', classifyProgram({ text: tool[1], quoted: false, quotedStart: false }, args.slice(at + 1), shell)])
+  }
+  if (name === 'yarn' && args[0]?.text === 'workspace') return classifyProgram(program, args.slice(2), shell)
+  // `npm run` alone only lists the scripts.
+  if (/^(npm|pnpm|yarn|bun)$/.test(name) && args.length === 1 && args[0].text === 'run') return 'normal'
   if (RUNNERS.has(name)) {
     const { name: tool } = subcommand(args, HEAVY_SUBCOMMANDS.get(name)?.valued ?? set('-p --package'))
     if (tool === 'kill-port') return 'light'
@@ -491,6 +553,7 @@ function classifyWords(words: Word[], shell: Shell, called: boolean): Kind {
     if (first.quotedStart || /^[$[@({]|^[+-]?\d[\d.]*([kmgt]b)?$/i.test(first.text)) return 'light'
     if (START_PROCESS.has(first.text.toLowerCase())) return classifyStart(words.slice(1))
     if (PS_KEYWORDS.has(first.text.toLowerCase())) return 'light'
+    if (/^(return|throw)$/i.test(first.text)) return classifyWords(words.slice(1), shell, false)
   }
 
   while (at < words.length) {
@@ -535,9 +598,33 @@ export function classify(command: string, shell: Shell = 'bash'): Kind {
   return classifyScript(command, shell, false)
 }
 
-function classifyScript(command: string, shell: Shell, isCalled: boolean): Kind {
-  const scan: Scan = { text: command, shell, segments: [], heredocs: [], unbalanced: false, depth: 0 }
+/** Whether what it starts goes on after the command itself has ended. */
+export function leavesRunning(command: string, shell: Shell = 'bash'): boolean {
+  const { segments, isDetached } = scanScript(command, shell)
+  const first = segments.map(({ words }) => words[0]?.text.toLowerCase() ?? '')
+  if (isDetached) return !first.includes('wait')
+  if (first.some(name => name === 'start-job' || name === 'start-threadjob')) {
+    return !first.some(name => name === 'wait-job' || name === 'receive-job')
+  }
+
+  return segments.some(({ words }) => {
+    // `start` may come after `cmd /c`.
+    const at = words.findIndex(word => !word.quoted && START_PROCESS.has(word.text.toLowerCase()))
+    const isCommand = at === 0 || (at > 0 && /^\/\/?c$/i.test(words[at - 1].text))
+
+    return isCommand && !words.slice(at).some(word => !word.quoted && /^(-wa(i|it)?(:(?!\$false).*)?|\/\/?wait)$/i.test(word.text))
+  })
+}
+
+function scanScript(command: string, shell: Shell): Scan {
+  const scan: Scan = { text: command, shell, segments: [], heredocs: [], unbalanced: false, isDetached: false, depth: 0 }
   scanCommands(scan, 0, '')
+
+  return scan
+}
+
+function classifyScript(command: string, shell: Shell, isCalled: boolean): Kind {
+  const scan = scanScript(command, shell)
   if (isCalled && scan.segments[0]) scan.segments[0].called = true
   const kinds = scan.segments.map(({ words, called }) => classifyWords(words, shell, called))
   if (scan.unbalanced) kinds.push('normal')

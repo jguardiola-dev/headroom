@@ -49,8 +49,11 @@ class FakeWindows:
     def is_mouse_down(self):
         return self.mouse_down
 
-    def is_game_exclusive(self):
+    def is_game_exclusive(self, monitor):
         return self.exclusive
+
+    def owner(self, hwnd):
+        return hwnd * 10
 
 
 class KeeperTest(unittest.TestCase):
@@ -187,6 +190,32 @@ class KeeperTest(unittest.TestCase):
         self.windows.add(1, SCREEN, is_full=True)
         self.windows.exclusive = True
         self.assertTrue(self.keep(3))
+        self.assertEqual(self.windows.moves, [])
+
+    def test_the_windows_of_a_game_are_never_touched(self):
+        self.keeper.game_pid = lambda: 10
+        self.windows.add(1, SCREEN, is_full=True)  # Without borders: Windows does not tell it apart.
+        self.assertTrue(self.keep(3))
+        self.windows.add(1, (2600, 0, STRIP + 50, 900))
+        self.windows.add(2, SCREEN, is_full=True)
+        self.assertFalse(self.keep())
+        self.assertEqual(set(self.windows.moves), {2})
+
+    def test_a_game_moved_before_it_was_known_goes_back(self):
+        self.windows.add(1, (4000, 0, STRIP + 50, 900))
+        self.keep(2)
+        self.assertEqual(len(self.windows.moves), 1)
+        self.keeper.game_pid = lambda: 10
+        self.keeper.give_back()
+        self.assertEqual(self.windows.rects[1], (4000, 0, STRIP + 50, 900))
+
+    def test_a_game_in_a_window_stays_where_the_user_puts_it(self):
+        self.keeper.game_pid = lambda: 10
+        self.windows.add(1, (4000, 0, STRIP + 50, 900))
+        self.keeper.note(SCREEN, STRIP)
+        self.keep()
+        self.windows.rects[1] = (3000, 0, STRIP + 20, 900)
+        self.keeper.give_back()
         self.assertEqual(self.windows.moves, [])
 
 

@@ -1,5 +1,6 @@
 """Opens the real panel for a moment and clicks it."""
 
+import queue
 import sys
 import tempfile
 import threading
@@ -10,10 +11,11 @@ from pathlib import Path
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
 
-from alerts import Alerts  # noqa: E402
+from alerts import Alert, Alerts  # noqa: E402
 from autolimit import AutoLimit  # noqa: E402
 from governor import Governor  # noqa: E402
 from limiter import Limiter  # noqa: E402
+import panel as panel_module  # noqa: E402
 from panel import Panel, make_dpi_aware  # noqa: E402
 from sensors import Proc, Sample  # noqa: E402
 from settings import Settings  # noqa: E402
@@ -27,6 +29,16 @@ class NoProcesses:
         return 0
 
 
+class FakeTray:
+    size = 16
+
+    def __init__(self, menu):
+        self.asked = queue.SimpleQueue()
+
+    def show(self, *shown):
+        self.shown = shown
+
+
 class PanelTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -37,6 +49,8 @@ class PanelTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.settings = Settings(Path(folder.name))
         self.settings.config["alert_wait_s"] = 0
+        self.settings.choose("language", "en")
+        self.settings.config.update(start_minimized=False, alert_sound=True, always_visible=True)
         self.governor = Governor(self.settings.config)
         self.sample = Sample(t=time.monotonic(), cpu=99, ram=50, procs=[
             Proc("chrome.exe", 31, 60.0, 4000.0), Proc("explorer.exe", 1, 5.0, 300.0)])
@@ -45,8 +59,11 @@ class PanelTest(unittest.TestCase):
         alerts = Alerts(self.settings.config, lambda name: self.limiter.can_limit(name) and not self.limiter.share(name))
         self.panel = Panel(self.governor, threading.RLock(), lambda: self.sample, time.monotonic,
                            self.settings, self.limiter, alerts, dock=False,
-                           auto_limit=AutoLimit(self.settings.config, self.limiter))
+                           auto_limit=AutoLimit(self.settings.config, self.limiter), make_tray=FakeTray)
+        self.tray = self.panel.tray
         self.addCleanup(self.panel.root.destroy)
+        sheet = self.panel.sheet
+        self.addCleanup(lambda: [sheet.window.after_cancel(timer) for timer in sheet.window.tk.call("after", "info")])
         self.panel.place()
         self.panel.root.update()
         self.panel.draw()
@@ -82,8 +99,6 @@ class PanelTest(unittest.TestCase):
         self.assertEqual(self.status(), "manual")
         self.click("Resume new work")
         self.assertEqual(self.status(), "holding")
-        self.click("✕")
-        self.assertTrue(self.panel.quit_event.is_set())
 
     def test_limits_from_the_panel(self):
         self.click("chrome")
@@ -111,16 +126,101 @@ class PanelTest(unittest.TestCase):
             self.assertIn("chrome", self.texts())
             self.assertGreaterEqual(sum(text.startswith("p") for text in self.texts()), least)
 
-    def test_minimized_leaves_only_the_taskbar_button(self):
-        self.click("–")
-        self.panel.root.update()
-        self.assertEqual(self.panel.root.state(), "withdrawn")
-        self.assertEqual(self.panel.button.window.state(), "iconic")
+    def test_put_away_only_the_icon_by_the_clock_is_left(self):
+        self.click("✕")
+        self.assertEqual((self.panel.root.state(), self.panel.button.window.state()), ("withdrawn", "withdrawn"))
+        self.assertFalse(self.panel.quit_event.is_set())
         self.assertIs(Settings(self.settings.state_path.parent).state["minimized"], True)
+        self.panel.changed_at -= 1
+        for _ in range(2):  # Clicked twice, as people do.
+            self.tray.asked.put("press")
+        self.panel.watch_requests()
+        self.assertEqual(self.panel.root.state(), "normal")
+        self.tray.asked.put("quit")
+        self.panel.watch_requests()
+        self.assertTrue(self.panel.quit_event.is_set())
+
+    def test_the_icon_only_changes_to_call(self):
+        self.ask()()
+        self.panel.draw()
+        quiet, told = self.tray.shown
+        self.assertEqual(told, "Headroom: Holding new work\nCPU 99% (limit 88%)\n0 running · 1 queued")
+        self.panel.minimize(True)
+        self.assertEqual(self.tray.shown[0], quiet)
+        self.panel.check_alerts()
+        self.panel.draw()
+        self.assertNotEqual(self.tray.shown[0], quiet)
+        self.assertEqual(self.panel.button.window.state(), "iconic")
+        self.panel.changed_at -= 1
         self.panel.button.window.deiconify()  # What pressing its button does.
         self.panel.root.update()
-        self.assertFalse(self.panel.is_minimized)
-        self.assertEqual((self.panel.root.state(), self.panel.button.window.state()), ("normal", "iconic"))
+        self.assertEqual((self.panel.root.state(), self.panel.button.window.state()), ("normal", "withdrawn"))
+
+    def test_an_alert_comes_back_when_a_more_pressing_one_ends(self):
+        kinds = {"stuck"}
+        alerts = self.panel.alerts
+        alerts.is_on = lambda kind: kind in kinds
+        new = [Alert("stuck", "", "")]
+        alerts.update = lambda *_: new.pop() if new else None
+        self.panel.check_alerts()
+        kinds.add("heat")
+        new.append(Alert("heat", "", "", params={"hot": "CPU"}))
+        self.panel.check_alerts()
+        self.assertEqual(self.panel.alert.kind, "heat")
+        kinds.remove("heat")
+        self.panel.check_alerts()
+        self.assertEqual(self.panel.alert.kind, "stuck")
+        self.panel.dismiss()
+        self.panel.check_alerts()
+        self.assertIsNone(self.panel.alert)
+
+    def test_without_a_place_of_its_own_a_click_elsewhere_hides_it(self):
+        panel = self.panel
+        self.settings.config["always_visible"], panel.dock = False, True
+        panel.placed = None
+        panel.place()
+        left, top = panel.placed[4][:2]
+        at, pressed, front = [left + 5, top + 5], [1], [77]
+
+        class Mouse:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def GetAsyncKeyState(self, key):
+                return pressed[0]
+
+            def GetForegroundWindow(self):
+                return front[0]
+
+            def GetCursorPos(self, point):
+                point._obj.x, point._obj.y = at
+
+        real, panel_module.user32 = panel_module.user32, Mouse()
+        try:
+            panel.changed_at -= 1
+            panel.hide_if_left()
+            self.assertFalse(panel.is_minimized)
+            panel.changed_at = time.monotonic()
+            at[0] = left - 5
+            panel.hide_if_left()
+            self.assertEqual(panel.is_minimized, False)  # Too soon: the click that opened it.
+            panel.changed_at -= 1
+            panel.hide_if_left()
+            self.assertTrue(panel.is_minimized)
+            panel.press()  # The same click, now on the icon.
+            self.assertTrue(panel.is_minimized)
+            panel.changed_at -= 1
+            panel.press()
+            self.assertFalse(panel.is_minimized)
+            pressed[0], front[0] = 0, 78
+            panel.changed_at -= 1
+            panel.hide_if_left()
+            self.assertFalse(panel.is_minimized)  # What was in front when it settled.
+            front[0] = 79  # Alt+Tab, or a click that is not told.
+            panel.hide_if_left()
+            self.assertTrue(panel.is_minimized)
+        finally:
+            panel_module.user32 = real
 
     def test_an_alert_stays_inside_the_strip(self):
         poll = self.ask()
@@ -130,7 +230,7 @@ class PanelTest(unittest.TestCase):
         self.panel.draw()
         self.assertIn("1 job is waiting", self.texts())
         self.assertEqual(len(self.panel.root.winfo_children()), windows)
-        self.assertEqual(self.panel.button.window.title(), "Headroom: 1 waiting")
+        self.assertEqual(self.panel.button.window.title(), "Headroom: 1 job is waiting")
         self.click("Limit chrome")
         self.assertEqual(self.limiter.share("chrome.exe"), 0.5)
         self.assertNotIn("1 job is waiting", self.texts())
@@ -138,24 +238,128 @@ class PanelTest(unittest.TestCase):
     def test_options(self):
         self.click("⚙")
         self.click("Sound when")
-        self.click("Always visible")
         self.click("Start minimized")
+        self.click("Always visible")
+        self.assertNotIn("Start minimized", self.texts())
         config = self.settings.config
         self.assertEqual((config["alert_sound"], config["always_visible"], config["start_minimized"]),
                          (False, False, True))
         self.click("−")  # The first one is how long to wait before telling.
         again = Settings(self.settings.state_path.parent).config
-        self.assertEqual((again["alert_sound"], again["alert_wait_s"]), (False, 30))
+        self.assertEqual((again["alert_sound"], again["alert_wait_s"]), (False, 60))
         self.assertFalse(any(text.startswith("Start with") for text in self.texts()))
+        self.click("Programs")
         self.assertNotIn("explorer", self.texts())  # Windows' own are not offered.
-        self.click("chrome")
-        self.assertEqual(config["auto_limit"], ["chrome.exe"])
-        self.click("chrome")
+        self.click("Off")  # The first column is what slows down by itself.
+        self.assertEqual((config["auto_limit"], config["games"]), (["chrome.exe"], []))
+        self.click("Off")
+        self.assertEqual(config["games"], ["chrome.exe"])
+        self.click("On")
         self.assertEqual(Settings(self.settings.state_path.parent).config["auto_limit"], [])
+        self.click("Limits")
+        limit = config["limits"]["cpu"]
+        limit["pause"] = 60
         self.click("Restore")
-        self.assertEqual((config["alert_sound"], config["alert_wait_s"]), (True, 60))
+        self.assertEqual(limit["pause"], 60)
+        self.click("Click again")
+        self.assertEqual(limit["pause"], 88)
+        self.assertEqual((config["alert_sound"], config["alert_wait_s"]), (False, 60))  # Only the limits.
         self.click("Done")
         self.assertIn("Headroom", self.texts())
+
+    def test_a_missing_temperature_is_explained(self):
+        self.click("CPU temperature")
+        self.panel.sheet._show_tip()
+        self.assertTrue(any("Core Temp" in text for text in self.texts()))
+
+    def test_a_game_can_be_told_not_to_be_and_back(self):
+        config = self.settings.config
+        self.panel.not_a_game("Kite")
+        self.assertEqual(config["not_games"], ["kite.exe"])
+        self.click("Kite is no longer")
+        self.assertEqual((config["games"], config["not_games"]), ([], []))
+        config["games"] = ["kite.exe"]
+        self.panel.not_a_game("Kite")
+        self.click("Kite is no longer")
+        self.assertEqual((config["games"], config["not_games"]), (["kite.exe"], []))
+        config["games"] = []
+        self.panel.was_game = lambda name: name == "chrome.exe"
+        self.click("⚙")
+        self.click("Programs")
+        self.assertIn("On", self.texts())  # Taken for a game by itself.
+        self.click("On")
+        self.assertEqual((config["games"], config["not_games"]), ([], ["chrome.exe"]))
+
+    def test_what_gave_up_stays_until_dismissed(self):
+        ticket = self.governor.request("heavy", "npm test", "s", time.monotonic(), agent="opencode")
+        self.governor.give_up(ticket, time.monotonic())
+        self.panel.check_alerts()
+        self.panel.draw()
+        self.assertIn("1 job gave up waiting", self.texts())
+        self.assertIn("Tell the agent to carry on in: opencode", self.texts())
+        self.panel.dismiss()
+        self.assertEqual((self.governor.gave_up, self.panel.alert), ({}, None))
+
+    def test_a_session_with_nothing_queued_can_go_first(self):
+        self.governor.cancel(self.governor.request("heavy", "x", "s", time.monotonic(), agent="opencode"), 0)
+        self.panel.draw()
+        self.click("opencode")
+        self.assertEqual(self.governor.preferred, {"s"})
+        self.assertIn("★", self.texts())
+
+    def test_rows_keep_still_under_the_pointer(self):
+        def names():
+            return [text for text in self.texts() if text in ("chrome", "explorer")]
+
+        before = names()
+        self.panel.sheet.pointer = self.panel.sheet.canvas.bbox(next(
+            i for i in self.panel.sheet.canvas.find_all() if self.panel.sheet.canvas.type(i) == "text"
+            and self.panel.sheet.canvas.itemcget(i, "text") == "chrome"))[:2]
+        self.sample.procs.reverse()
+        self.panel.draw()
+        self.assertEqual(names(), before)
+        self.panel.sheet.pointer = None
+        self.panel.draw()
+        self.assertEqual(names(), before[::-1])
+
+    def test_explanations(self):
+        self.sample.cpu_temp = 60
+        self.governor.observe(self.sample)
+        self.panel.draw()
+        self.click("CPU temperature")
+        surface = self.panel.sheet
+        self.assertIsNotNone(surface._timer)
+        surface._show_tip()
+        self.assertEqual(sum(text.startswith("How hot the processor") for text in self.texts()), 1)
+        self.panel.draw()  # It outlives the redraw of every second.
+        self.assertEqual(sum(text.startswith("How hot the processor") for text in self.texts()), 1)
+        x0, y0, x1, y1 = surface.canvas.bbox("tip")
+        self.assertTrue(0 <= x0 and x1 <= surface.px(252) and y1 <= surface.canvas.winfo_height())
+        surface.canvas.event_generate("<Leave>")
+        self.panel.root.update()
+        self.assertFalse(surface.canvas.find_withtag("tip"))
+
+    def test_priority_from_the_jobs(self):
+        self.ask()
+        later = self.governor.request("heavy", "npm run build", "other", time.monotonic())
+        self.panel.draw()
+        self.click("npm run build")
+        self.assertEqual(self.governor.snapshot(time.monotonic())["waiting"][0]["ticket"], later)
+        self.click("☆")
+        self.assertTrue(self.governor.snapshot(time.monotonic())["waiting"][0]["preferred"])
+
+    def test_game_mode_is_shown_and_can_be_denied(self):
+        self.governor.set_mode("SomeGame", False)
+        self.panel.draw()
+        self.click("Playing SomeGame")
+        self.assertEqual(self.settings.config["not_games"], ["somegame.exe"])
+
+    def test_every_text_is_in_spanish(self):
+        self.settings.config["language"] = "es"
+        self.panel.draw()
+        self.assertIn("Lo que más gasta", self.texts())
+        self.panel.show_page("options")
+        self.assertIn("Empezar minimizado", self.texts())
 
     def test_drawing_does_not_pile_up_callbacks(self):
         count = lambda: len(self.panel.sheet.canvas._tclCommands or [])

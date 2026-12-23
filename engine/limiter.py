@@ -8,6 +8,8 @@ import os
 import threading
 from ctypes import wintypes as w
 
+from family import AGENT
+
 # Windows itself, its security and what draws the screen: slowing these slows
 # or endangers everything else.
 PROTECTED = {
@@ -73,8 +75,8 @@ class Windows:
         return found
 
     def read(self, pid):
-        """(creation time, its threads mask, the machine's mask), or None if it may not be changed."""
-        handle = self.k.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED, False, pid)
+        """(creation time, its threads mask, the machine's mask), or None if it may not be read."""
+        handle = self.k.OpenProcess(PROCESS_QUERY_LIMITED, False, pid)
         if not handle:
             return None
         try:
@@ -97,6 +99,10 @@ class Windows:
             self.k.CloseHandle(handle)
 
 
+def program_of(group):
+    return group.lower().removesuffix(AGENT)
+
+
 def part_of(machine, share):
     """The first threads of the machine's mask that make up that share."""
     bits = [1 << i for i in range(machine.bit_length()) if machine >> i & 1]
@@ -104,10 +110,13 @@ def part_of(machine, share):
 
 
 class Limiter:
-    def __init__(self, system=None, save=lambda state: None, saved=None):
-        """save(state) keeps what is needed to undo the limits after a crash; saved is the last one kept."""
+    def __init__(self, system=None, save=lambda state: None, saved=None, group_of=None):
+        """save(state) keeps what is needed to undo the limits after a crash; saved is the last one kept.
+        group_of(pid) says which group a process is in, or None if not known yet; without it, its exe."""
         self.system = system or Windows()
         self.save = save
+        self.group_of = group_of
+        self.game_pid = None  # not to be touched on a guess
         self.lock = threading.RLock()
         self.threads = os.cpu_count() or 1
         self.shares = {}
@@ -138,7 +147,7 @@ class Limiter:
                 pass  # The limits are lifted; only the note of them could not be updated.
 
     def can_limit(self, name):
-        return name.lower() not in PROTECTED
+        return program_of(name) not in PROTECTED
 
     def share(self, name):
         return self.shares.get(name.lower())
@@ -195,13 +204,18 @@ class Limiter:
     def _apply_to(self, name, share, processes):
         # What a limited program starts inherits its mask, so its children are
         # part of the group: otherwise lifting the limit would miss them.
-        names = {pid: exe.lower() for pid, _, exe in processes}
+        if self.group_of:
+            names = {pid: (self.group_of(pid) or "").lower() for pid, _, _ in processes}
+        else:
+            names = {pid: exe.lower() for pid, _, exe in processes}
         children = {}
         for pid, parent, _ in processes:
             children.setdefault(parent, []).append(pid)
 
         def is_other(pid):
-            return names.get(pid) != name and names.get(pid) in self.shares
+            # A program and the browser a tool opened of it are never limited as one.
+            other = names.get(pid, "")
+            return other != name and (other in self.shares or program_of(other) == program_of(name))
 
         queue = [(pid, 0) for pid, exe in names.items() if exe == name]
         # A child already known stays a member when the parent that led to it ends.
@@ -211,7 +225,8 @@ class Limiter:
         done, changed, failed = {os.getpid()}, 0, 0
         while queue:
             pid, parent_created = queue.pop()
-            if pid in done:
+            # One with no group yet is left for the next call.
+            if pid in done or not names.get(pid):
                 continue
             facts = self.system.read(pid)
             if facts is None:
@@ -258,7 +273,7 @@ class Limiter:
             found = [(facts, pid, parent) for pid, parent, _ in processes
                      if (facts := self.system.read(pid)) and self._has_inherited(*facts)]
             for facts, pid, parent in sorted(found):  # Oldest first: parents before children.
-                if parent in self.reached or parent not in alive:
+                if parent in self.reached or (parent not in alive and pid != self.game_pid):
                     self.reached.add(pid)
                     self.system.write(pid, facts[2])
             self.since, self.reached = None, set()

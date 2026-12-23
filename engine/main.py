@@ -111,13 +111,20 @@ def take_single_instance(runtime):
 def run(args, runtime):
     from alerts import Alerts
     from autolimit import AutoLimit
+    from connect import Agents
+    from courtesy import BELOW_PRIORITY, IDLE_PRIORITY, Courtesy
+    from family import Family
     from governor import Governor
+    from history import History
     from limiter import Limiter
     from panel import Panel, make_dpi_aware
+    from presence import Presence
     from sensors import Sensors, SimulatedSensors
     from server import HeadroomServer
     from settings import Settings
     from startup import Startup
+    from titles import Titles
+    from tray import Tray
 
     make_dpi_aware()
     # Or a full PC would starve the very thing that watches it.
@@ -129,10 +136,14 @@ def run(args, runtime):
     config = settings.config
     governor, lock = Governor(config), threading.RLock()
     # Given what an earlier run that crashed left limited, it lifts it.
-    limiter = Limiter(save=lambda state: settings.remember("limited", state), saved=settings.state.get("limited"))
+    family = None if args.sim else Family()
+    limiter = Limiter(save=lambda state: settings.remember("limited", state), saved=settings.state.get("limited"),
+                      group_of=family.group_of if family else None)
+    courtesy = Courtesy(save=lambda state: settings.remember("yielding", state), saved=settings.state.get("yielding"))
+    presence, history = Presence(config), History(runtime / "history.json")
     alerts = Alerts(config, lambda name: limiter.can_limit(name) and limiter.share(name) is None)
     auto_limit = AutoLimit(config, limiter)
-    sensors = SimulatedSensors(args.sim) if args.sim else Sensors()
+    sensors = SimulatedSensors(args.sim) if args.sim else Sensors(family)
     latest = [None]
     stopping = threading.Event()
 
@@ -141,30 +152,51 @@ def run(args, runtime):
             started = time.monotonic()
             try:
                 sample = sensors.read()
+                game, away = presence.update(time.monotonic())
+                limiter.game_pid = presence.game_pid
                 with lock:
+                    governor.set_mode(game, away, presence.is_open)
                     governor.observe(sample)
                     governor.tick(time.monotonic())
                     state = governor.snapshot(time.monotonic())
                 latest[0] = sample
+                history.observe(sample, state)
                 auto_limit.update(state, time.monotonic())
                 limiter.apply()
             except Exception:
                 # The governor reports itself blind once readings go stale.
                 log_error(runtime)
+            try:  # Apart: nothing above may leave the agents slowed after a game.
+                game = presence.game_pid
+                if family and (game or config["background"]):
+                    # What has a window is being used, whoever opened it.
+                    shown = presence.shown()
+                    spared = family.spared(presence.game_pid, shown)
+                    courtesy.apply(family.agent_work() - spared, IDLE_PRIORITY if game else BELOW_PRIORITY, spared | shown)
+                else:
+                    courtesy.lift()
+            except Exception:
+                log_error(runtime)
             stopping.wait(max(0.05, config["sample_s"] - (time.monotonic() - started)))
 
-    # A trial run in another folder must not change what starts with Windows.
-    startup = Startup(HERE / "main.py") if runtime == DEFAULT_RUNTIME else None
-    if startup:
+    # A trial run in another folder must not change what starts with Windows, nor other agents.
+    is_default = runtime == DEFAULT_RUNTIME
+    startup = Startup(HERE / "main.py") if is_default else None
+    agents = Agents(HERE.parent, runtime=runtime) if is_default else None
+    for kept in filter(None, (startup, agents)):
         try:
-            startup.refresh()
-        except OSError:
+            kept.refresh()
+        except (OSError, ValueError):
             log_error(runtime)  # Not a reason to go without the panel.
+    titles, sessions = Titles(), {}
     panel = Panel(governor, lock, lambda: latest[0], time.monotonic, settings, limiter, alerts, dock=not args.float,
-                  startup=startup, auto_limit=auto_limit)
+                  startup=startup, auto_limit=auto_limit, was_game=lambda name: name in presence.seen,
+                  game_pid=lambda: presence.game_pid, history=history, agents=agents, make_tray=Tray,
+                  title_of=lambda session: titles.name(session, *sessions.get(session, ())))
     panel.root.report_callback_exception = lambda *_: log_error(runtime)
     token = secrets.token_urlsafe(32)
-    server = HeadroomServer(governor, lock, token, on_quit=panel.quit_event.set, on_show=panel.show_event.set)
+    server = HeadroomServer(governor, lock, token, on_quit=panel.quit_event.set, on_show=panel.show_event.set, say=panel.words,
+                            on_session=lambda session, transcript, folder: sessions.update({session: (transcript, folder)}))
     server.start()
     sampler = threading.Thread(target=sample_forever, daemon=True)
     sampler.start()
@@ -179,7 +211,13 @@ def run(args, runtime):
     finally:
         stopping.set()
         sampler.join(3)
-        limiter.restore_all()
+        # Each on its own: one that fails must not leave the others undone, nor
+        # pass a deliberate close for a crash.
+        for undo in (limiter.restore_all, courtesy.close, history.close):
+            try:
+                undo()
+            except Exception:
+                log_error(runtime)
     # Reached only on a deliberate close; a crash leaves the file, which is how
     # the plugin tells the two apart.
     endpoint.unlink(missing_ok=True)

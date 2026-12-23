@@ -4,11 +4,14 @@ import ctypes
 import http.client
 import json
 import os
+import re
 import struct
 import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass, field, fields, replace
+
+from family import AGENT, Family
 
 GB = 1024 ** 3
 MB = 1024 ** 2
@@ -24,9 +27,14 @@ _NEXT = struct.Struct("<I")             # 0
 _PRIVATE_WS = struct.Struct("<q")       # 8
 _TIMES = struct.Struct("<qqq")          # 32: create, user, kernel
 _NAME = struct.Struct("<H6xQ")          # 56: UNICODE_STRING length, buffer
-_PID = struct.Struct("<Q")              # 80
+_PID = struct.Struct("<Q")              # 80, and the parent's at 88
 
 FILE_MAP_READ = 4
+
+GPU_COUNTER = r"\GPU Engine(*)\Utilization Percentage"
+PDH_FMT_DOUBLE = 0x200
+PDH_MORE_DATA = 0x800007D2
+_ENGINE = re.compile(r"pid_(\d+)_.*engtype_(.*)$")
 
 LHM_HOST = "127.0.0.1"
 LHM_PORT = 8085
@@ -47,6 +55,11 @@ class Proc:
     count: int
     cpu: float
     ram_mb: float
+    gpu: float = 0.0
+
+
+def _no_top():
+    return {"cpu": None, "gpu": None, "ram": None}
 
 
 @dataclass
@@ -64,6 +77,8 @@ class Sample:
     vram_used_gb: float | None = None
     vram_total_gb: float | None = None
     procs: list = field(default_factory=list)
+    # The single biggest group of all for "cpu", "gpu" and "ram", or None.
+    top: dict = field(default_factory=_no_top)
 
 
 class _MemoryStatus(ctypes.Structure):
@@ -127,6 +142,87 @@ class _Nvml:
 
     def close(self):
         self.lib.nvmlShutdown()
+
+
+def biggest(procs):
+    """Sample.top for these groups. Nobody is named for using nothing."""
+    top = _no_top()
+    for kind, amount in (("cpu", "cpu"), ("gpu", "gpu"), ("ram", "ram_mb")):
+        leader = max(procs, key=lambda p: getattr(p, amount), default=None)
+        if leader is not None and getattr(leader, amount) > 0:
+            top[kind] = leader
+    return top
+
+
+def gpu_by_pid(readings):
+    """{pid: percent} from [(instance name, percent)]: each process's busiest engine type."""
+    engines = {}
+    for name, value in readings:
+        found = _ENGINE.match(name)
+        if found:
+            key = int(found[1]), found[2]
+            engines[key] = engines.get(key, 0.0) + value
+    busiest = {}
+    for (pid, _), value in engines.items():
+        busiest[pid] = max(value, busiest.get(pid, 0.0))
+    return busiest
+
+
+class _CounterValue(ctypes.Structure):
+    _fields_ = [("status", wintypes.DWORD), ("value", ctypes.c_double)]
+
+
+class _CounterItem(ctypes.Structure):
+    _fields_ = [("name", wintypes.LPWSTR), ("reading", _CounterValue)]
+
+
+class _GpuEngines:
+    """The GPU counters Task Manager shows, per process, through PDH."""
+
+    def __init__(self):
+        pdh = ctypes.WinDLL("pdh")
+        handle = ctypes.c_void_p
+        dword = ctypes.POINTER(wintypes.DWORD)
+        signatures = {
+            "PdhOpenQueryW": [wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(handle)],
+            "PdhAddEnglishCounterW": [handle, wintypes.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(handle)],
+            "PdhCollectQueryData": [handle],
+            "PdhGetFormattedCounterArrayW": [handle, wintypes.DWORD, dword, dword, ctypes.c_void_p],
+            "PdhCloseQuery": [handle],
+        }
+        for name, argtypes in signatures.items():
+            function = getattr(pdh, name)
+            function.argtypes = argtypes
+            function.restype = wintypes.DWORD
+        self.pdh = pdh
+        self.query, self.counter = handle(), handle()
+        if pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query)) != 0:
+            raise OSError("PdhOpenQuery failed")
+        if pdh.PdhAddEnglishCounterW(self.query, GPU_COUNTER, 0, ctypes.byref(self.counter)) != 0:
+            self.close()
+            raise OSError("no GPU counters")
+        pdh.PdhCollectQueryData(self.query)  # A rate needs an earlier sample.
+
+    def read(self):
+        """{pid: percent} since the last read; empty when there is nothing to tell."""
+        if self.pdh.PdhCollectQueryData(self.query) != 0:
+            return {}
+        size, count = wintypes.DWORD(), wintypes.DWORD()
+        status = self.pdh.PdhGetFormattedCounterArrayW(
+            self.counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), None)
+        if status != PDH_MORE_DATA:
+            return {}
+        buffer = ctypes.create_string_buffer(size.value)
+        if self.pdh.PdhGetFormattedCounterArrayW(
+                self.counter, PDH_FMT_DOUBLE, ctypes.byref(size), ctypes.byref(count), buffer) != 0:
+            return {}
+        items = (_CounterItem * count.value).from_buffer(buffer)
+        # Status 0 and 1 are valid data; the rest is a process just born or gone.
+        return gpu_by_pid((item.name, item.reading.value)
+                          for item in items if item.reading.status in (0, 1))
+
+    def close(self):
+        self.pdh.PdhCloseQuery(self.query)
 
 
 def parse_lhm(data):
@@ -260,7 +356,12 @@ class _LhmPoller(threading.Thread):
 
 
 class Sensors:
-    def __init__(self):
+    def __init__(self, family=None):
+        self.family = Family() if family is None else family
+        try:
+            self._engines = _GpuEngines()
+        except (OSError, AttributeError):
+            self._engines = None
         self._ncpu = os.cpu_count() or 1
         self._kernel32 = None
         self._query = None
@@ -310,7 +411,7 @@ class Sensors:
         sample.cpu = self._cpu(times)
         total_ram = self._read_memory(sample)
         self._read_gpu(sample)
-        sample.procs = self._read_procs(times, total_ram)
+        sample.procs, sample.top = self._read_procs(times, total_ram)
         # Windows itself offers no CPU temperature; these two programs do.
         if self._kernel32 is not None:
             sample.cpu_temp = read_core_temp(self._kernel32)
@@ -322,6 +423,9 @@ class Sensors:
         self._lhm.stop_event.set()
         self._lhm.join(timeout=2)
         self._close_nvml()
+        if self._engines is not None:
+            self._engines.close()
+            self._engines = None
 
     # -- CPU and memory
 
@@ -415,7 +519,7 @@ class Sensors:
     # -- processes
 
     def _process_snapshot(self):
-        """Yields (pid, create_time, cpu_time, private_bytes, name) for every process."""
+        """Yields (pid, create_time, cpu_time, private_bytes, name, parent) for every process."""
         needed = wintypes.ULONG()
         for _ in range(5):
             status = self._query(SYSTEM_PROCESS_INFORMATION, self._buffer,
@@ -437,6 +541,7 @@ class Sensors:
             created, user, kernel = _TIMES.unpack_from(view, offset + 32)
             length, pointer = _NAME.unpack_from(view, offset + 56)
             pid = _PID.unpack_from(view, offset + 80)[0]
+            parent = _PID.unpack_from(view, offset + 88)[0]
             if pid == 0:
                 name = "Idle"
             elif pointer:
@@ -444,14 +549,15 @@ class Sensors:
                 name = bytes(view[start:start + length]).decode("utf-16-le", "replace")
             else:
                 name = "?"
-            yield pid, created, user + kernel, private, name
+            yield pid, created, user + kernel, private, name, parent
             if not step:
                 return
             offset += step
 
     def _read_procs(self, times, total_ram):
+        """(the heaviest groups, Sample.top)."""
         if self._query is None:
-            return []
+            return [], _no_top()
         total = None
         if times is not None and self._proc_total is not None:
             total = times[0] - self._proc_total
@@ -459,32 +565,42 @@ class Sensors:
                 total = None
         # The baseline only moves once the window is long enough to measure.
         advance = total is not None or self._proc_total is None
+        try:
+            processes = list(self._process_snapshot())
+        except (OSError, struct.error):
+            return [], _no_top()
+        self.family.update([(pid, parent, created, name)
+                            for pid, created, _, _, name, parent in processes])
+        gpu = self._engines.read() if self._engines is not None else {}
         groups = {}
         seen = {}
-        try:
-            for pid, created, cpu_time, private, name in self._process_snapshot():
-                key = (pid, created)
-                seen[key] = cpu_time
-                if name in IGNORED_PROCS:
-                    continue
-                percent = 0.0
-                if total and key in self._proc_times:
-                    percent = 100.0 * max(0, cpu_time - self._proc_times[key]) / total
-                group = groups.setdefault(name, Proc(name, 0, 0.0, 0.0))
-                group.count += 1
-                group.cpu += percent
-                group.ram_mb += private / MB
-        except (OSError, struct.error):
-            return []
+        for pid, created, cpu_time, private, name, _ in processes:
+            key = (pid, created)
+            seen[key] = cpu_time
+            if name in IGNORED_PROCS:
+                continue
+            percent = 0.0
+            if total and key in self._proc_times:
+                percent = 100.0 * max(0, cpu_time - self._proc_times[key]) / total
+            wanted = self.family.group_of(pid) or name.lower()
+            group = groups.get(wanted)
+            if group is None:
+                shown = name + AGENT if wanted.endswith(AGENT) else name
+                group = groups[wanted] = Proc(shown, 0, 0.0, 0.0)
+            group.count += 1
+            group.cpu += percent
+            group.ram_mb += private / MB
+            group.gpu = min(100.0, group.gpu + gpu.get(pid, 0.0))
         if advance and times is not None:
             self._proc_times = seen
             self._proc_total = times[0]
         total_mb = total_ram / MB if total_ram else None
 
         def weight(proc):
-            return max(proc.cpu / 100, proc.ram_mb / total_mb if total_mb else 0.0)
+            return max(proc.cpu / 100, proc.gpu / 100, proc.ram_mb / total_mb if total_mb else 0.0)
 
-        return sorted(groups.values(), key=weight, reverse=True)[:TOP_PROCS]
+        heaviest = sorted(groups.values(), key=weight, reverse=True)[:TOP_PROCS]
+        return heaviest, biggest(groups.values())
 
 
 class SimulatedSensors:
@@ -501,7 +617,8 @@ class SimulatedSensors:
             self._last = self._parse(data)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
-        return replace(self._last, t=time.monotonic(), procs=list(self._last.procs))
+        return replace(self._last, t=time.monotonic(), procs=list(self._last.procs),
+                       top=dict(self._last.top))
 
     @staticmethod
     def _parse(data):
@@ -510,11 +627,11 @@ class SimulatedSensors:
             return value if valid else None
 
         values = {f.name: number(data.get(f.name))
-                  for f in fields(Sample) if f.name not in ("t", "procs")}
+                  for f in fields(Sample) if f.name not in ("t", "procs", "top")}
         procs = [Proc(str(p["name"]), int(p.get("count", 1)),
-                      float(p.get("cpu", 0)), float(p.get("ram_mb", 0)))
+                      float(p.get("cpu", 0)), float(p.get("ram_mb", 0)), float(p.get("gpu", 0)))
                  for p in data.get("procs") or []]
-        return Sample(t=time.monotonic(), procs=procs, **values)
+        return Sample(t=time.monotonic(), procs=procs, top=biggest(procs), **values)
 
     def close(self):
         pass

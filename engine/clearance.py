@@ -31,6 +31,8 @@ shell32 = ctypes.WinDLL("shell32")
 dwmapi = ctypes.WinDLL("dwmapi")
 WNDENUMPROC = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 user32.EnumWindows.argtypes = [WNDENUMPROC, w.LPARAM]
+user32.GetForegroundWindow.restype = w.HWND
+user32.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
 user32.IsWindowVisible.argtypes = user32.IsIconic.argtypes = user32.IsZoomed.argtypes = [w.HWND]
 user32.GetWindowRect.argtypes = [w.HWND, ctypes.POINTER(w.RECT)]
 user32.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
@@ -181,9 +183,18 @@ class Windows:
     def is_mouse_down(self):
         return user32.GetAsyncKeyState(VK_LBUTTON) < 0
 
-    def is_game_exclusive(self):
-        """A game that owns the screen: resizing it would throw it out of full screen."""
-        state = ctypes.c_int()
+    def owner(self, hwnd):
+        pid = w.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
+    def is_game_exclusive(self, monitor):
+        """A game that owns this screen: resizing it would throw it out of full screen."""
+        state, rect = ctypes.c_int(), w.RECT()
+        # Windows does not say on which screen: the game is the one in front.
+        if not user32.GetWindowRect(user32.GetForegroundWindow(), ctypes.byref(rect)) or not (
+                rect.left < monitor[2] and rect.right > monitor[0] and rect.top < monitor[3] and rect.bottom > monitor[1]):
+            return False
         return (shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0
                 and state.value == RUNNING_D3D_FULL_SCREEN)
 
@@ -204,7 +215,9 @@ def is_near(a, b):
 
 
 class Keeper:
-    def __init__(self, windows=None, clock=time.monotonic):
+    def __init__(self, windows=None, clock=time.monotonic, game_pid=lambda: None):
+        """game_pid() -> the game that is on, whose windows are never touched."""
+        self.game_pid = game_pid
         self.windows = windows or Windows()
         self.clock = clock
         self._moved = {}  # hwnd -> [where it was, where it settled or None, is_full, its move before full screen]
@@ -219,15 +232,18 @@ class Keeper:
             for hwnd, before in returning.items():
                 self._moved.setdefault(hwnd, [before, None, False, None])
         for app in self.windows.apps(monitor):
-            if app.frame[2] > strip_left and not app.is_full:
+            if app.frame[2] > strip_left and not app.is_full and not self._is_game(app.hwnd):
                 self._moved.setdefault(app.hwnd, [app.rect, None, False, None])
 
     def keep_clear(self, monitor, strip_left):
         """Moves what covers the strip. True when the strip must step behind instead."""
         self._follow_full()
         apps = self.windows.apps(monitor)
-        if any(app.is_full for app in apps) and self.windows.is_game_exclusive():
+        of_game = [app for app in apps if self._is_game(app.hwnd)]
+        if any(app.is_full for app in of_game) or (
+                any(app.is_full for app in apps) and self.windows.is_game_exclusive(monitor)):
             return True
+        apps = [app for app in apps if app not in of_game]
         is_mouse_down, now = self.windows.is_mouse_down(), self.clock()
         self._tries = {hwnd: tried for hwnd, tried in self._tries.items() if now - tried[1] < FORGIVE_AFTER_S}
         for app in apps:
@@ -261,6 +277,10 @@ class Keeper:
             self.windows.move(app.hwnd, target, app.is_full)
         return False
 
+    def _is_game(self, hwnd):
+        game = self.game_pid()
+        return bool(game) and self.windows.owner(hwnd) == game
+
     def _follow_full(self):
         """Forgets the ones that left full screen; those that stay keep the taskbar under them."""
         for hwnd, (before, settled, is_full, earlier) in list(self._moved.items()):
@@ -287,7 +307,8 @@ class Keeper:
         returning = {}
         for hwnd, (before, settled, is_full, _) in self._moved.items():
             now = self.windows.rect(hwnd)
-            if now is not None and (settled is None or is_near(settled, now)):
+            # A game not moved from here is left where it is.
+            if now is not None and (not self._is_game(hwnd) if settled is None else is_near(settled, now)):
                 self.windows.move(hwnd, before, is_full)
                 if not is_full:
                     returning[hwnd] = before

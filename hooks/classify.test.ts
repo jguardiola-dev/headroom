@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { classify } from './classify'
+import { classify, leavesRunning } from './classify'
 import type { Kind, Shell } from './classify'
 
 const CASES: [Shell, Kind, string[]][] = [
@@ -35,6 +35,18 @@ const CASES: [Shell, Kind, string[]][] = [
       'npx kill-port 3000',
       '/usr/bin/ls -la',
       "cat <<'EOF'\n$(npm ci)\nEOF",
+      'taskkill /F /IM node.exe || exit 0',
+      'kill %1; wait',
+      'pgrep node | while read p; do kill $p; done',
+      'docker container stop web',
+      'docker compose kill',
+      'sc.exe stop Spooler',
+      'pm2 stop all',
+      'netstat -ano | findstr :3000',
+      'git reflog && git grep x',
+      'ollama stop llama3',
+      './gradlew --stop',
+      'conda activate x',
       'cat <<EOF\nhello $((1 + 2))\nEOF\nls',
     ],
   ],
@@ -53,6 +65,11 @@ const CASES: [Shell, Kind, string[]][] = [
       'net stop Spooler',
       'wsl --shutdown',
       '$a, $b = Get-Date',
+      'try { Stop-Process -Id 12 -Force } catch { }',
+      'Get-CimInstance Win32_Process | Invoke-CimMethod -MethodName Terminate',
+      'Push-Location app; ls; Pop-Location',
+      'taskkill /F /IM node.exe; exit 0',
+      'function Get-It { return Get-Date }',
     ],
   ],
   [
@@ -87,6 +104,27 @@ const CASES: [Shell, Kind, string[]][] = [
       'yarn',
       'yarn jest',
       'yarn --cwd app jest',
+      'node node_modules/vite/bin/vite.js build',
+      'node ./node_modules/.bin/jest',
+      'node --test',
+      'bunx vite build',
+      'bun x vite build',
+      'yarn workspace app build',
+      'corepack pnpm install',
+      'next build',
+      'docker buildx build .',
+      'docker exec app npm run build',
+      'cross-env NODE_ENV=production vite build',
+      'stdbuf -oL make -j8',
+      'eval "npm ci"',
+      'python -m build',
+      'cargo run',
+      'dotnet run',
+      'npm run build 2>&1 | tail -20',
+      'conda env create -f environment.yml',
+      'make |& tee log',
+      "echo $'it\\'s' && npm ci",
+      'npm run build &',
     ],
   ],
   [
@@ -103,6 +141,10 @@ const CASES: [Shell, Kind, string[]][] = [
       '$out = & "C:\\tools\\ffmpeg.exe" -i a.mp4 b.mp4',
       '$out=& "C:\\tools\\ffmpeg.exe" -i a.mp4',
       'if ($true) { npm ci }',
+      'try { npm ci } catch { exit 1 }',
+      'iex "npm run build"',
+      'function f { return npm ci }',
+      'Start-Job { npm run build }',
       'npm `\n  ci',
       '$x, $y = npm ci',
       'Start-Process npm ci',
@@ -126,6 +168,8 @@ const CASES: [Shell, Kind, string[]][] = [
     [
       'python script.py',
       'node server.js',
+      'npm run',
+      'docker exec app ls',
       'git commit -m "make the header smaller"',
       "cat > a.sh <<'EOF'\nnpm run build\nEOF\npython a.py",
       'echo $(python x.py)',
@@ -142,7 +186,7 @@ const CASES: [Shell, Kind, string[]][] = [
       "awk 'BEGIN{system(\"make\")}'",
     ],
   ],
-  ['powershell', 'normal', ['wsl docker build -t app .', 'Start-Process -Wait', '.\\Get-Dependencies.ps1', '[Diagnostics.Process]::Start("ffmpeg", "-i a")', '& $exe --go', '$r = & $exe --go', 'python script.py']],
+  ['powershell', 'normal', ['iex $script', 'iex (Get-Content a.ps1 -Raw)', 'wsl docker build -t app .', 'Start-Process -Wait', '.\\Get-Dependencies.ps1', '[Diagnostics.Process]::Start("ffmpeg", "-i a")', '& $exe --go', '$r = & $exe --go', 'python script.py']],
 ]
 
 describe('classify', () => {
@@ -153,6 +197,41 @@ describe('classify', () => {
       expect(got).toEqual(commands.map(command => `${command} -> ${kind}`))
     })
   }
+
+  test('tells what goes on after the command ends', () => {
+    const cases: [Shell, string, boolean][] = [
+      ['bash', 'npm run build &', true],
+      ['bash', 'nohup npm run build > log 2>&1 &', true],
+      ['bash', '(npm run build &)', true],
+      ['bash', 'npm run a & npm run b & wait', false],
+      ['bash', 'npm ci && npm run build &> log', false],
+      ['bash', 'echo "a & b"', false],
+      ['bash', 'make |& tee log', false],
+      ['bash', 'npm run build 2>&1 | tail -20', false],
+      ['bash', 'npm run build > log 2>&1', false],
+      ['bash', 'echo x >&2', false],
+      ['bash', 'if (( n & 1 )); then npm ci; fi', false],
+      ['bash', '(( x & 1 )) && make', false],
+      ['bash', '(( x & 1 )) && make &', true],
+      ['powershell', 'npm test 2>&1 | Select-Object -Last 5', false],
+      ['powershell', 'npm run build *>&1', false],
+      ['bash', "& 'C:/VS/MSBuild.exe' app.sln", false],
+      ['bash', 'cmd //c start npm run build', true],
+      ['powershell', 'Start-Process npm ci', true],
+      ['powershell', 'Start-Process npm ci -WindowStyle Hidden', true],
+      ['powershell', 'Start-Process npm ci -Wait', false],
+      ['powershell', 'Start-Process npm -Wait:$true', false],
+      ['powershell', 'Start-Process npm -Wait:$false', true],
+      ['powershell', 'Start-Job { npm ci }', true],
+      ['powershell', '$j = 1; Start-Job { npm ci } | Out-Null; Wait-Job 1', false],
+      ['powershell', 'npm run build &', true],
+      ['powershell', '& npm run build', false],
+    ]
+
+    expect(cases.map(([shell, command]) => [command, leavesRunning(command, shell)])).toEqual(
+      cases.map(([, command, isLeft]) => [command, isLeft]),
+    )
+  })
 
   test('broken input never throws', () => {
     const broken = [')', '}', '$(', '`', '<<EOF', '<<', '\\', '&', '| |', '('.repeat(5000), '${', '"$(', '@"\n', 'constructor', '__proto__', 'toString x']

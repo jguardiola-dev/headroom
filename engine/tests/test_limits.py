@@ -103,6 +103,13 @@ class LimiterTest(unittest.TestCase):
         self.limiter.set("node.exe", None)
         self.assertEqual([self.windows.mask(p) for p in (210, 211)], [ALL, 0xFF])
 
+    def test_the_game_is_not_touched_on_a_guess(self):
+        self.limiter.game_pid = 210
+        self.limiter.cycle("node.exe")
+        self.windows.rows[210] = [205, "game.exe", 6000, 0xFF]
+        self.limiter.set("node.exe", None)
+        self.assertEqual(self.windows.mask(210), 0xFF)
+
     def test_one_kept_to_half_by_someone_else_is_left_alone(self):
         self.limiter.cycle("chrome.exe")
         self.windows.rows[400] = [300, "game.exe", 6000, 0xFF]
@@ -172,6 +179,38 @@ class LimiterTest(unittest.TestCase):
         self.limiter.cycle("node.exe")
         self.assertIn("node.exe", self.limiter.refused)
 
+    def test_a_browser_a_tool_opened_is_limited_apart(self):
+        windows = FakeWindows([(100, 1, "chrome.exe"), (101, 100, "chrome.exe"), (200, 1, "node.exe"),
+                               (400, 200, "chrome.exe"), (401, 400, "chrome.exe"), (500, 101, "chrome.exe")])
+        groups = {100: "chrome.exe", 101: "chrome.exe", 200: "node.exe", 400: "chrome.exe|agent",
+                  401: "chrome.exe|agent", 500: "chrome.exe|agent"}
+        limiter = Limiter(windows, group_of=groups.get)
+        masks = lambda: [windows.mask(p) for p in (100, 101, 200, 400, 401, 500)]
+        limiter.set("chrome.exe", 0.5)
+        self.assertEqual(masks(), [0xFF, 0xFF, ALL, ALL, ALL, ALL])
+        limiter.set("chrome.exe", None)
+        limiter.set("Chrome.exe|agent", 0.25)
+        self.assertEqual(masks(), [ALL, ALL, ALL, 0xF, 0xF, 0xF])
+        limiter.restore_all()
+        self.assertEqual(masks(), [ALL] * 6)
+
+    def test_one_with_no_group_yet_waits_for_the_next_call(self):
+        groups = {100: "chrome.exe"}
+        limiter = Limiter(self.windows, group_of=groups.get)
+        limiter.set("chrome.exe", 0.5)
+        self.assertEqual([self.windows.mask(p) for p in (100, 101)], [0xFF, ALL])
+        groups[101] = "chrome.exe"
+        limiter.apply()
+        self.assertEqual(self.windows.mask(101), 0xFF)
+        del groups[101]  # Forgotten for a moment: what it had is still known.
+        limiter.apply()
+        limiter.restore_all()
+        self.assertEqual([self.windows.mask(p) for p in (100, 101)], [ALL, ALL])
+
+    def test_a_browser_a_tool_opened_of_windows_is_protected_too(self):
+        self.assertFalse(self.limiter.can_limit("Explorer.exe|agent"))
+        self.assertTrue(self.limiter.can_limit("chrome.exe|agent"))
+
     def test_a_real_process(self):
         child = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
         try:
@@ -206,6 +245,13 @@ class AutoLimitTest(unittest.TestCase):
         self.assertEqual(self.at(55, 80), 0.5)
         self.assertEqual(self.at(62, 60), 0.5)
         self.assertIsNone(self.at(70, 60))
+
+    def test_a_listed_browser_is_not_the_one_a_tool_opened(self):
+        groups = {100: "chrome.exe", 200: "chrome.exe|agent"}
+        self.limiter.group_of = groups.get
+        self.config["auto_limit"] = ["chrome.exe|agent"]
+        self.at(0, 90)
+        self.assertEqual([self.limiter.system.mask(p) for p in (100, 200)], [ALL, 0xFF])
 
     def test_a_full_graphics_card_slows_nothing(self):
         self.assertIsNone(self.at(0, 50, gpu=99))
@@ -279,22 +325,55 @@ class SettingsTest(unittest.TestCase):
         for _ in range(9):
             settings.move_resume("cpu", 1)
         self.assertEqual(Settings(self.runtime).config["limits"]["cpu"]["resume"], 87)
-        settings.reset()
+        settings.switch("game_mode", False)
+        settings.reset_limits()
+        self.assertIs(settings.config["game_mode"], False)  # Only the limits.
         self.assertEqual((limits["pause"], limits["resume"]), (88, 70))
         self.assertEqual(Settings(self.runtime).config, settings.config)
 
     def test_starting_with_windows(self):
         key = r"Software\HeadroomTest"
         self.addCleanup(lambda: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key))
-        old, new = Startup("old.py", key=key), Startup("new.py", key=key)
+        launcher = self.runtime / "start.pyw"
+        old, new = [Startup(self.runtime / name / "main.py", key=key, launcher=launcher, approved_key=key + "\\Approved") for name in ("build-old", "build-new")]
         old.refresh()
         self.assertFalse(old.is_on())
+        self.assertFalse(launcher.exists())
         old.set(True)
+        self.assertIn(str(launcher), old._read())
+        self.assertNotIn("build-old", old._read())
         new.refresh()
         self.assertTrue(new.is_on())
-        self.assertIn("new.py", new._read())
+        self.assertIn("build-new", launcher.read_text("utf-8"))
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:  # As 0.1 left it.
+            winreg.SetValueEx(handle, "Headroom", 0, winreg.REG_SZ, '"pythonw.exe" "0.1\\main.py"')
+        new.refresh()
+        self.assertEqual(new._read(), new.command)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key + "\\Approved") as handle:  # What the Task Manager does.
+            winreg.SetValueEx(handle, "Headroom", 0, winreg.REG_BINARY, bytes([3] + [0] * 11))
+        self.addCleanup(lambda: winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key + "\\Approved"))
+        new.refresh()
+        self.assertFalse(new.is_on())
+        new.set(True)
+        self.assertTrue(new.is_on())
         new.set(False)
         self.assertFalse(new.is_on())
+        self.assertFalse(launcher.exists())
+
+    def test_the_launcher_runs_the_script_or_leaves_quietly(self):
+        plugin = self.runtime / "plug in's"
+        plugin.mkdir()
+        (plugin / "beside.py").write_text("WORD = 'ran'", "utf-8")
+        (plugin / "main.py").write_text(
+            "from pathlib import Path\nimport beside\n"
+            "if __name__ == '__main__':\n    Path(__file__).with_name('out').write_text(beside.WORD)\n", "utf-8")
+        startup = Startup(plugin / "main.py", key=r"Software\HeadroomTest", launcher=self.runtime / "home" / "start.pyw")
+        startup._write_launcher()
+        run = lambda: subprocess.run([sys.executable, str(startup.launcher)], capture_output=True, timeout=20)
+        self.assertEqual((run().returncode, (plugin / "out").read_text()), (0, "ran"))
+        (plugin / "main.py").unlink()
+        gone = run()
+        self.assertEqual((gone.returncode, gone.stdout, gone.stderr), (0, b"", b""))
 
     def test_a_broken_file_leaves_the_defaults(self):
         for text in ("{", "[]", '{"limits": 3, "max_heavy": "x", "auto_limit": 4}', '{"limits": {"cpu": {"pause": 10}, "x": {}}}'):
@@ -306,24 +385,37 @@ class SettingsTest(unittest.TestCase):
 
 class AlertsTest(unittest.TestCase):
     def setUp(self):
-        self.alerts = Alerts({"alert_wait_s": 60, "alert_heat_s": 30}, lambda name: name != "game.exe")
+        self.alerts = Alerts({"alert_wait_s": 60, "alert_heat_s": 30, "limits": {"cpu_temp": {"max": 90}, "gpu_temp": {"max": 88}}}, lambda name: name != "game.exe")
         self.sample = Sample(t=0, procs=[Proc("game.exe", 1, 50, 1), Proc("chrome.exe", 9, 40, 1)])
 
     def state(self, status="ok", over=(), waited=()):
         names = ("cpu", "cpu_temp", "gpu_temp", "ram")
-        return {"status": status, "reasons": ["why"], "metrics": {n: {"over": n in over} for n in names},
+        return {"status": status, "reasons": ["why"], "notes": [["limit", {"metric": n}] for n in over],
+                "metrics": {n: {"over": n in over, "avg": 95 if n in over else 50} for n in names},
                 "waiting": [{"waited_s": s} for s in waited]}
 
     def tell(self, t, **state):
         return self.alerts.update(self.state(**state), self.sample, t)
 
+    def test_what_will_solve_itself_is_not_told(self):
+        state = self.state("holding", ["cpu"], [500])
+        for extra in ({"running": [{}]}, {"mode": {"game": "game"}}, {"status": "manual"}):
+            self.assertIsNone(self.alerts.update({**state, **extra}, self.sample, 0))
+        # The one that made room has just ended: its time starts now.
+        free = {**state, "running": [], "mode": {"game": None}}
+        self.assertIsNone(self.alerts.update(free, self.sample, 1))
+        self.assertIsNone(self.alerts.update(free, self.sample, 60))
+        self.assertEqual(self.alerts.update(free, self.sample, 61).kind, "stuck")
+
     def test_stuck_work_is_told_once_until_it_clears(self):
-        self.assertIsNone(self.tell(0, status="holding", over=["cpu"], waited=[59]))
-        alert = self.tell(1, status="holding", over=["cpu"], waited=[60, 3])
+        self.assertIsNone(self.tell(0, status="holding", over=["cpu"], waited=[1]))
+        self.assertIsNone(self.tell(59, status="holding", over=["cpu"], waited=[60]))
+        alert = self.tell(60, status="holding", over=["cpu"], waited=[61, 3])
         self.assertEqual((alert.kind, alert.title, alert.program), ("stuck", "2 jobs are waiting", "chrome.exe"))
-        self.assertIsNone(self.tell(2, status="holding", over=["cpu"], waited=[61]))
-        self.assertIsNone(self.tell(3))
-        self.assertIsNotNone(self.tell(4, status="holding", over=["cpu"], waited=[70]))
+        self.assertIsNone(self.tell(61, status="holding", over=["cpu"], waited=[62]))
+        self.assertIsNone(self.tell(62))
+        self.assertIsNone(self.tell(63, status="holding", over=["cpu"], waited=[64]))
+        self.assertIsNotNone(self.tell(123, status="holding", over=["cpu"], waited=[124]))
 
     def test_heat_must_last(self):
         self.assertIsNone(self.tell(0, over=["gpu_temp"]))
@@ -331,6 +423,30 @@ class AlertsTest(unittest.TestCase):
         alert = self.tell(30, over=["gpu_temp"])
         # Holding back a program's processor use would not cool the graphics card.
         self.assertEqual((alert.title, alert.program), ("GPU too hot", None))
+        self.assertIn("fans", alert.advice)
+
+    def test_over_a_low_limit_is_not_too_hot(self):
+        state = self.state(over=["cpu_temp"])
+        state["metrics"]["cpu_temp"]["avg"] = 89
+        for t in (0, 100):
+            self.assertIsNone(self.alerts.update(state, self.sample, t))
+
+    def test_the_game_is_never_the_one_to_limit(self):
+        state = {**self.state(over=["cpu_temp"]), "mode": {"game": "Chrome"}}
+        self.alerts.update(state, self.sample, 0)
+        self.assertEqual((alert := self.alerts.update(state, self.sample, 30)).kind, "heat")
+        self.assertIsNone(alert.program)
+
+    def test_what_gave_up_is_told_when_the_game_or_the_pause_ends(self):
+        state = {**self.state(), "gave_up": [{}]}
+        self.assertIsNone(self.alerts.update({**state, "mode": {"game": "x"}}, self.sample, 0))
+        self.assertIsNone(self.alerts.update({**state, "status": "manual"}, self.sample, 1))
+        self.assertEqual(self.alerts.update(state, self.sample, 2).kind, "gave_up")
+        self.assertIsNone(self.alerts.update(state, self.sample, 3))
+
+    def test_says_what_can_be_done(self):
+        self.tell(0, status="holding", over=["ram"], waited=[1])
+        self.assertIn("memory", self.tell(60, status="holding", over=["ram"], waited=[61]).advice)
 
     def test_a_pause_by_hand_is_not_news(self):
         self.assertIsNone(self.tell(0, status="manual", waited=[500]))

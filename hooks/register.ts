@@ -1,6 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
-import { classify } from './classify'
+import { classify, leavesRunning } from './classify'
 
 type Endpoint = { port: number; token: string; pid: number }
 type Reply = {
@@ -9,12 +9,18 @@ type Reply = {
   position?: number | null
   reasons?: string[]
   blind?: boolean
+  // The place and the reason, in the user's language.
+  said?: string
+  // While they play, or have paused work: worth a longer wait.
+  patient?: boolean
+  ok?: boolean
 }
 
 // Below the 30 s a fetch may take.
 const WAIT_S = 20
 // A tool hook may spend 20 minutes in calls; stop well short of that.
 const GIVE_UP_MS = 10 * 60_000
+const PATIENT_MS = 15 * 60_000
 // A slot is given up after 90 s without a sign of life.
 const BEAT_MS = 25_000
 const OFF = 'Headroom off: work is not being held'
@@ -121,14 +127,28 @@ async function admit(
   kind: 'normal' | 'heavy',
   label: string,
   signal: AbortSignal,
-): Promise<{ deny: string } | { ticket?: string }> {
+): Promise<{ deny: string } | { ticket?: string; wish?: object }> {
   // The panel shows one line of it, and the engine refuses very long requests.
-  const wish = { kind, label: label.slice(0, 160), session: await $.session.id(), wait_s: 0 }
+  const wish = {
+    kind,
+    label: label.slice(0, 160),
+    session: await $.session.id(),
+    wait_s: 0,
+    agent: 'Claude',
+    // For the panel to name the session by. Work is held just the same without.
+    folder: await $.session.root().catch(() => undefined),
+    transcript: await $.session
+      .info()
+      .then(info => info.transcriptPath)
+      .catch(() => undefined),
+  }
   // Ask without waiting first: the ticket must be known before any wait, so
   // an interrupted wait can be cancelled.
   let reply = await ask($, '/acquire', wish)
   let ticket = reply?.ticket
-  const startedAt = await $.clock.now()
+  let patience = GIVE_UP_MS
+  let last = await $.clock.now()
+  let waited = 0
   const aborted = new Promise<void>(resolve => {
     if (signal.aborted) resolve()
     else signal.addEventListener('abort', () => resolve(), { once: true })
@@ -136,11 +156,17 @@ async function admit(
 
   while (reply?.status === 'queued') {
     const why = reply.reasons?.[0] ?? 'waiting for headroom'
-    $.ui.status(`Headroom: queued #${reply.position ?? '?'} · ${why}`)
+    $.ui.status(`Headroom: ${reply.said ?? `queued #${reply.position ?? '?'} · ${why}`}`)
+    // Kept once given, or the end of a game would refuse what waited through it.
+    if (reply.patient) patience = PATIENT_MS
 
-    const isLate = (await $.clock.now()) - startedAt > GIVE_UP_MS
+    // A turn longer than its call is the PC asleep, or its clock set: not a wait.
+    const now = await $.clock.now()
+    waited += Math.min(Math.max(now - last, 0), (WAIT_S + 10) * 1000)
+    last = now
+    const isLate = waited > patience
     if (signal.aborted || isLate) {
-      await ask($, '/cancel', { ticket })
+      await ask($, '/cancel', { ticket, late: isLate && !signal.aborted })
       $.ui.status(undefined)
 
       return {
@@ -149,7 +175,7 @@ async function admit(
           : why === 'paused by you'
             ? 'The user has paused new work in the Headroom panel, so this did ' +
               'not run. Do not work around it: tell them it is waiting for them.'
-            : `Headroom held this for 10 minutes and did not run it: ${why}. ` +
+            : `Headroom held this for ${patience / 60_000} minutes and did not run it: ${why}. ` +
               'Do not work around it: do lighter work, or tell the user and ' +
               'try again later.',
       }
@@ -176,7 +202,7 @@ async function admit(
   }
   $.ui.status(reply.blind ? 'Headroom has no sensor readings' : undefined)
 
-  return { ticket }
+  return { ticket, wish }
 }
 
 export const register: Register = on => {
@@ -201,12 +227,14 @@ export const register: Register = on => {
     if (at) await call($, at, '/show', {})
     const state =
       at &&
-      (await call<{ status: string; reasons: string[]; waiting: unknown[] }>(
+      (await call<{ status: string; reasons: string[]; waiting: unknown[]; said?: string }>(
         $,
         at,
         '/state',
       ))
     if (!state) return { text: 'Headroom started but is not answering.' }
+
+    if (state.said) return { text: `Headroom: ${state.said}` }
 
     return {
       text:
@@ -223,19 +251,33 @@ export const register: Register = on => {
     { tool: ['Bash', 'PowerShell', 'Monitor'] },
     async ($, e, next) => {
       const command = 'command' in e ? String(e.command ?? '') : ''
-      const kind = classify(
-        command,
-        e.tool === 'PowerShell' ? 'powershell' : 'bash',
-      )
+      const shell = e.tool === 'PowerShell' ? 'powershell' : 'bash'
+      const kind = classify(command, shell)
       if (kind === 'light') return next(e)
 
       const turn = await admit($, kind, command, next.signal)
       if ('deny' in turn) return turn
-      const { ticket } = turn
+      let { ticket } = turn
       if (ticket === undefined) return next(e)
 
+      let isOver = false
+      let isBeating = false
+      const renew = async () => {
+        const reply = await ask($, '/renew', { ticket })
+        if (reply?.ok !== false || isOver) return
+        // An engine that started again does not know of it: it is running all the same.
+        const at = await endpoint($)
+        const known = at && (await call<Reply>($, at, '/adopt', turn.wish ?? {}))
+        if (known?.ticket === undefined) return
+        ticket = known.ticket
+        if (isOver) await ask($, '/release', { ticket })
+      }
       const beat = $.clock.every(BEAT_MS, () => {
-        void ask($, '/renew', { ticket })
+        if (isBeating) return
+        isBeating = true
+        void renew().finally(() => {
+          isBeating = false
+        })
       })
       let isStillRunning = false
 
@@ -243,11 +285,14 @@ export const register: Register = on => {
         const ran = await next(e)
         const result = ran.result as { backgroundTaskId?: string } | undefined
         isStillRunning =
-          e.tool === 'Monitor' || result?.backgroundTaskId !== undefined
+          e.tool === 'Monitor' ||
+          result?.backgroundTaskId !== undefined ||
+          leavesRunning(command, shell)
 
         return ran
       } finally {
         beat.cancel()
+        isOver = !isStillRunning
         // Nothing says when a background command ends. Its slot is left to
         // expire, so that a burst of them is still spaced out.
         if (!isStillRunning) await ask($, '/release', { ticket })

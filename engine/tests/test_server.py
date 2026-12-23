@@ -109,6 +109,15 @@ class ServerTest(unittest.TestCase):
         self.call("POST", "/cancel", {"ticket": answer["ticket"]})
         self.assertEqual(self.state()["waiting"], [])
 
+    def test_said_in_the_users_language_and_given_up_late(self):
+        self.server.say = lambda key, **params: "<" + key.format(**params) + ">"
+        self.governor.set_manual_hold(True)
+        answer = self.call("POST", "/acquire", {"kind": "heavy", "label": "x", "session": "s"})[1]
+        self.assertEqual((answer["said"], answer["patient"]), ("<queued #1> · <paused by you>", True))
+        self.assertIn("<Paused by you> · <paused by you>", self.call("GET", "/state")[1]["said"])
+        self.call("POST", "/cancel", {"ticket": answer["ticket"], "late": True})
+        self.assertEqual([one["session"] for one in self.call("GET", "/state")[1]["gave_up"]], ["s"])
+
     def test_queued_acquire_is_granted_on_recovery(self):
         self.feed(99)
         result = {}
@@ -182,6 +191,56 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(self.show.wait(5))
         self.assertEqual(self.call("POST", "/quit", {})[1], {"ok": True})
         self.assertTrue(self.quit.wait(5))
+
+    def post(self, path, **body):
+        return self.call("POST", path, body)
+
+    def test_extra_fields_of_acquire_and_release_by_call(self):
+        told = []
+        self.server.on_session = lambda *args: told.append((args, self.lock._is_owned()))
+        status, answer = self.post("/acquire", kind="heavy", label="job", session="one", agent="a" * 99,
+                                   call="c1", transcript="t" * 2000, folder="f", lease_s=600)
+        self.assertEqual((status, answer["status"]), (200, "granted"))
+        self.post("/acquire", kind="normal", session="one")
+        nulls = dict.fromkeys(("agent", "call", "transcript", "folder", "lease_s"))
+        self.assertEqual(self.post("/acquire", kind="normal", **nulls)[1]["status"], "granted")
+        self.assertEqual(told, [(("one", "t" * 1000, "f"), False)])
+        running = self.state()["running"][0]
+        self.assertEqual(running["agent"], "a" * 40)
+        self.assertEqual(self.governor._tickets[answer["ticket"]].lease_s, 600)
+        self.assertEqual(self.post("/release", session="one", call="nope"), (200, {"ok": True}))
+        self.assertEqual(len(self.state()["running"]), 1)
+        self.assertEqual(self.post("/release", session="one", call="c1"), (200, {"ok": True}))
+        self.assertEqual(self.state()["running"], [])
+
+    def test_bad_extra_fields(self):
+        for extra in ({"agent": 1}, {"call": 0}, {"transcript": []}, {"folder": 2},
+                      {"lease_s": "9"}, {"lease_s": True}):
+            self.assertEqual(self.post("/acquire", kind="heavy", **extra)[0], 400, extra)
+        self.assertEqual(self.post("/release", call="c")[0], 400)
+        self.assertEqual(self.post("/release")[0], 400)
+        self.assertEqual(self.post("/cancel", session="s", call="c")[0], 400)
+        self.assertEqual(self.post("/first")[0], 400)
+        self.assertEqual(self.post("/prefer", session="s", on="yes")[0], 400)
+        self.assertEqual(self.post("/prefer", on=True)[0], 400)
+        self.assertEqual(self.state()["waiting"], [])
+
+    def test_a_failing_session_callback_costs_no_work(self):
+        self.server.on_session = mock.Mock(side_effect=RuntimeError)
+        self.assertEqual(self.acquire()[1]["status"], "granted")
+        self.server.on_session.assert_called_once()
+
+    def test_first_and_prefer(self):
+        self.feed(99)
+        self.acquire(label="a")
+        second = self.post("/acquire", kind="heavy", label="b", session="t")[1]["ticket"]
+        third = self.acquire(label="c")[1]["ticket"]
+        self.assertEqual(self.post("/prefer", session="t", on=True), (200, {"ok": True}))
+        self.assertEqual(self.post("/first", ticket=third), (200, {"ok": True}))
+        state = self.state()
+        self.assertEqual([w["label"] for w in state["waiting"]], ["c", "b", "a"])
+        self.assertEqual(state["preferred"], ["t"])
+        self.assertEqual(self.post("/wait", ticket=second)[1]["position"], 2)
 
     def test_stop_ends_long_polls(self):
         self.feed(99)

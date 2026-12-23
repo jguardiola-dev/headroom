@@ -7,7 +7,7 @@ from types import SimpleNamespace
 ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ENGINE)
 
-from governor import Governor  # noqa: E402
+from governor import REASONS, Governor, text  # noqa: E402
 
 with open(os.path.join(ENGINE, "defaults.json"), encoding="utf-8") as handle:
     DEFAULTS = json.load(handle)
@@ -244,7 +244,7 @@ class GovernorTest(unittest.TestCase):
         ticket = self.ask("heavy", 0.0)
         self.assertFalse(self.g.renew(ticket, 0.0))
         self.assertEqual(self.status(ticket, 0.0), "granted")
-        for t in range(60, 1201, 60):
+        for t in range(20, 1201, 20):
             self.assertTrue(self.g.renew(ticket, float(t)))
             self.g.tick(float(t))
         self.assertEqual(self.g.snapshot(1200.0)["running"][0]["ran_s"], 1200.0)
@@ -275,7 +275,268 @@ class GovernorTest(unittest.TestCase):
     def test_snapshot_is_json_ready(self):
         self.g.observe(sample(0.0))
         self.ask("heavy", 0.0)
+        self.g.prefer("s", True)
         json.dumps(self.g.snapshot(0.0))
+
+    def notes_match(self, t):
+        snap = self.g.snapshot(t)
+        json.dumps(snap)
+        self.assertTrue(all(key in REASONS for key, _ in snap["notes"]))
+        self.assertEqual([text(key, params) for key, params in snap["notes"]], snap["reasons"])
+        return snap["status"], [key for key, _ in snap["notes"]]
+
+    def test_notes_say_the_same_as_reasons(self):
+        self.assertEqual(self.notes_match(0.0), ("blind", ["no_data"]))
+        self.g.observe(sample(0.0))
+        self.assertEqual(self.notes_match(0.0), ("ok", []))
+        self.g.observe(sample(20.0, cpu=74))
+        self.ask("heavy", 20.0)
+        self.assertEqual(self.notes_match(20.0), ("tight", ["headroom"]))
+        self.g.observe(sample(40.0, ram=99))
+        self.assertEqual(self.notes_match(40.0), ("holding", ["limit"]))
+        self.assertEqual(self.g.snapshot(40.0)["notes"][0][1],
+                         {"metric": "ram", "name": "RAM", "unit": "%", "value": "99", "limit": 85})
+        self.assertEqual(self.notes_match(60.0), ("holding", ["blind_hold"]))
+        self.g.observe(sample(61.0))
+        self.assertEqual(self.notes_match(61.0), ("holding", ["steady"]))
+        self.g.set_manual_hold(True)
+        self.assertEqual(self.notes_match(61.0), ("manual", ["paused"]))
+
+    def test_one_job_and_several_are_worded_apart(self):
+        self.assertEqual(text("running_one", {"count": 1}), "1 heavy job already running")
+        self.assertEqual(text("running_many", {"count": 2}), "2 heavy jobs already running")
+
+    def test_a_game_allows_one_heavy_job(self):
+        self.g.set_mode("Some Game", True)
+        self.g.observe(sample(0.0))
+        a, b = self.ask("heavy", 0.0), self.ask("heavy", 0.0)
+        self.assertEqual(self.status(a, 0.0), "granted")
+        self.assertEqual(self.g.poll(b, 7.0)["reasons"], ["1 heavy job already running"])
+        snap = self.g.snapshot(7.0)
+        self.assertEqual((snap["mode"], snap["max_heavy"]), ({"game": "Some Game", "away": False}, 1))
+
+    def test_a_game_ignores_the_graphics_card(self):
+        self.g.set_mode("Some Game", False)
+        self.g.observe(sample(0.0, gpu=100, vram=100))
+        self.assertEqual(self.status(self.ask("heavy", 0.0), 0.0), "granted")
+        metric = self.g.snapshot(0.0)["metrics"]["gpu"]
+        self.assertEqual((metric["ignored"], metric["over"], metric["pause"], metric["value"]),
+                         (True, False, 95, 100))
+        self.assertFalse(self.g.snapshot(0.0)["metrics"]["cpu"]["ignored"])
+
+    def test_a_game_holds_gpu_heat_only_at_its_maximum(self):
+        self.g.set_mode("Some Game", False)
+        self.g.observe(sample(0.0, gpu_temp=87))
+        metric = self.g.snapshot(0.0)["metrics"]["gpu_temp"]
+        self.assertEqual((metric["pause"], metric["resume"], metric["over"]), (88, 84, False))
+        self.assertEqual(self.g.snapshot(0.0)["status"], "ok")
+        self.g.observe(sample(10.0, gpu_temp=88))
+        self.assertEqual(self.g.snapshot(10.0)["reasons"], ["GPU temp 88°C (limit 88°C)"])
+        self.feed(14, 20, gpu_temp=85)
+        self.assertEqual(self.g.snapshot(33.0)["reasons"],
+                         ["waiting for headroom: GPU temp 85°C (needs 84°C)"])
+        self.feed(37, 9, gpu_temp=84)
+        self.assertEqual(self.g.snapshot(45.0)["status"], "ok")
+
+    def test_a_game_ends_a_hold_that_only_the_graphics_card_caused(self):
+        self.feed(0, 3, gpu=100)
+        self.assertEqual(self.g.snapshot(2.0)["status"], "holding")
+        self.g.set_mode("Some Game", False)
+        self.feed(3, 8, gpu=100)
+        self.assertEqual(self.g.snapshot(10.0)["status"], "holding")
+        self.feed(11, 1, gpu=100)
+        self.assertEqual(self.g.snapshot(11.0)["status"], "ok")
+        self.g.set_mode(None, False)
+        self.feed(12, 1, gpu=100)
+        self.assertEqual(self.g.snapshot(12.0)["status"], "holding")
+
+    def test_away_doubles_heavy_jobs_up_to_eight(self):
+        self.g.set_mode(None, True)
+        snap = self.g.snapshot(0.0)
+        self.assertEqual((snap["max_heavy"], snap["mode"]), (4, {"game": None, "away": True}))
+        self.assertEqual(snap["metrics"]["cpu"]["pause"], 88)
+        g = Governor({**DEFAULTS, "max_heavy": 6})
+        g.set_mode(None, True)
+        self.assertEqual(g.snapshot(0.0)["max_heavy"], 8)
+        g.set_mode(None, False)
+        self.assertEqual(g.snapshot(0.0)["max_heavy"], 6)
+
+    def test_line_order_first_then_preferred_then_arrival(self):
+        self.g.observe(sample(0.0, ram=99))
+        a, b, c, d = (self.g.request("heavy", n, n, 0.0, agent="Claude") for n in "abcd")
+        self.g.prefer("c", True)
+        self.g.bring_first(b)
+        self.g.bring_first(d)
+        self.g.bring_first("nope")
+        snap = self.g.snapshot(0.0)
+        self.assertEqual([w["label"] for w in snap["waiting"]], ["d", "b", "c", "a"])
+        self.assertEqual([(w["first"], w["preferred"], w["agent"]) for w in snap["waiting"]][1:3],
+                         [(True, False, "Claude"), (False, True, "Claude")])
+        self.assertEqual(snap["preferred"], ["c"])
+        self.assertEqual([self.g.poll(x, 0.0)["position"] for x in (d, b, c, a)], [1, 2, 3, 4])
+        self.g.let_next_through(0.0)
+        self.assertEqual((self.status(b, 0.0), self.status(d, 0.0)), ("queued", "granted"))
+        self.g.prefer("c", False)
+        self.g.prefer("c", False)
+        self.assertEqual(self.g.snapshot(0.0)["preferred"], [])
+        self.assertEqual([w["label"] for w in self.g.snapshot(0.0)["waiting"]], ["b", "a", "c"])
+
+    def test_a_brought_first_heavy_job_is_granted_before_an_earlier_one(self):
+        self.g.observe(sample(0.0))
+        a, b = self.ask("heavy", 0.0), self.ask("heavy", 0.0)
+        self.g.bring_first(b)
+        self.assertEqual(self.g.poll(a, 0.0)["reasons"], ["waiting behind an earlier heavy job"])
+        self.assertEqual(self.status(b, 0.0), "granted")
+
+    def test_own_lease_length_and_its_ceiling(self):
+        self.g.observe(sample(0.0))
+        long = self.g.request("heavy", "a", "s", 0.0, lease_s=600)
+        huge = self.g.request("normal", "b", "s", 0.0, lease_s=5000)
+        short = self.g.request("normal", "c", "s", 0.0, lease_s=5)
+        plain = self.g.request("normal", "d", "s", 0.0, lease_s=0)
+        for ticket in (long, huge, short, plain):
+            self.assertEqual(self.status(ticket, 0.0), "granted")
+
+        def alive(t):
+            for second in range(int(self.g._last_tick or 0), int(t) + 1):
+                self.g.tick(float(second))
+            return [self.status(x, t) != "unknown" for x in (long, huge, short, plain)]
+
+        self.assertEqual(alive(6.0), [True, True, False, True])
+        self.assertEqual(alive(91.0), [True, True, False, False])
+        self.assertEqual(alive(601.0), [False, True, False, False])
+        self.assertEqual(alive(901.0), [False, False, False, False])
+
+    def test_release_by_call(self):
+        self.g.observe(sample(0.0))
+        one = self.g.request("heavy", "a", "s", 0.0, call="c1")
+        other = self.g.request("heavy", "b", "t", 0.0, call="c1")
+        none = self.g.request("normal", "c", "s", 0.0)
+        for args in (("s", "nope"), ("s", None), ("s", ""), ("u", "c1")):
+            self.g.release_call(*args, 0.0)
+        self.assertEqual(len(self.g.snapshot(0.0)["waiting"]), 3)
+        self.g.release_call("s", "c1", 0.0)
+        self.assertEqual([w["ticket"] for w in self.g.snapshot(0.0)["waiting"]], [other, none])
+        self.assertEqual(self.status(one, 0.0), "unknown")
+
+
+
+class LongRunTest(unittest.TestCase):
+    """What only shows after a while."""
+
+    def setUp(self):
+        self.gov = Governor(DEFAULTS)
+
+    def run_for(self, start, seconds, polled=(), **values):
+        """Second by second; the first moment each of the polled was granted."""
+        granted = {}
+        for t in range(start, start + seconds):
+            self.gov.observe(sample(float(t), **values))
+            self.gov.tick(float(t))
+            for ticket in polled:
+                if ticket not in granted and self.gov.poll(ticket, float(t))["status"] == "granted":
+                    granted[ticket] = t
+        return granted
+
+    def test_the_pc_slept(self):
+        self.gov.observe(sample(0.0))
+        self.gov.tick(0.0)
+        running, waiting = self.gov.request("heavy", "a", "x", 0.0), self.gov.request("heavy", "b", "y", 0.0)
+        self.gov.poll(running, 0.0)
+        self.gov.poll(waiting, 0.0)
+        self.gov.tick(7200.0)
+        state = self.gov.snapshot(7200.0)
+        self.assertEqual((len(state["running"]), len(state["waiting"])), (1, 1))
+        self.assertEqual(state["waiting"][0]["waited_s"], 0)
+
+    def test_waking_up_does_not_let_all_through_unseen(self):
+        self.run_for(0, 5, ram=95)
+        jobs = [self.gov.request("normal", "a", "x", 4.0) for _ in range(5)]
+        self.gov.tick(3600.0)
+        self.assertEqual({self.gov.poll(job, 3600.0)["status"] for job in jobs}, {"queued"})
+        self.assertEqual(self.run_for(3601, 5, jobs, ram=95), {})
+
+    def test_memory_settled_between_the_marks_lets_one_at_a_time(self):
+        jobs = [self.gov.request("heavy", "a", "x", 0.0), self.gov.request("heavy", "b", "x", 0.0)]
+        granted = self.run_for(0, 300, jobs, ram=80)
+        self.assertEqual(list(granted), jobs[:1])
+        self.assertGreaterEqual(granted[jobs[0]], 120)
+        # The first one gives no sign of life and expires after 90 s.
+        granted = self.run_for(300, 200, jobs[1:], ram=80)
+        self.assertGreaterEqual(granted[jobs[1]], 120 + 90 + 120)
+
+    def test_a_peak_does_not_hold_for_ever_what_settles_under_the_limit(self):
+        self.run_for(0, 10, ram=95)
+        job = self.gov.request("normal", "a", "x", 10.0)
+        self.assertEqual(self.run_for(10, 60, [job], ram=80), {})
+        self.assertIn(job, self.run_for(70, 90, [job], ram=80))
+        self.assertEqual(self.gov.snapshot(160.0)["status"], "ok")
+
+    def test_priority_leaves_a_turn_for_the_others(self):
+        self.gov.prefer("star", True)
+        other, now, when = self.gov.request("heavy", "b", "other", 0.0), 0, None
+        self.gov.observe(sample(0.0))
+        while when is None and now < 600:
+            job = self.gov.request("heavy", "a", "star", float(now))
+            granted = self.run_for(now, 40, [job, other])
+            self.gov.release(job, now + 39.0)
+            now += 40
+            when = granted.get(other)
+            # Another of its jobs is always there already.
+            self.gov.cfg = {**self.gov.cfg, "max_heavy": 1}
+        self.assertLessEqual(when, 240)
+
+    def test_a_game_left_open_does_not_hold_by_the_card_it_fills(self):
+        self.gov.set_mode(None, False, True)
+        self.run_for(0, 5, vram=95, gpu=99)
+        state = self.gov.snapshot(4.0)
+        self.assertEqual((state["status"], state["mode"]["game"], state["max_heavy"]), ("ok", None, 2))
+
+    def test_what_was_running_is_taken_in_and_whoever_left_is_soon_forgotten(self):
+        self.gov.observe(sample(0.0))
+        self.gov.adopt("heavy", "a", "x", 0.0)
+        self.assertEqual(len(self.gov.snapshot(0.0)["running"]), 1)
+        gone = self.gov.request("heavy", "b", "x", 0.0)
+        self.gov.hurry(gone, 0.0)
+        self.run_for(0, 13)
+        self.assertEqual(self.gov.poll(gone, 12.0)["status"], "unknown")
+
+
+class GaveUpTest(unittest.TestCase):
+    def setUp(self):
+        self.gov = Governor(DEFAULTS)
+        self.gov.observe(sample(0, cpu=10))
+
+    def test_kept_until_its_session_gets_going(self):
+        self.gov.set_manual_hold(True)
+        first, other = (self.gov.request("heavy", "build", session, 0, agent="a") for session in "xy")
+        self.assertTrue(self.gov.poll(first, 0)["patient"])
+        for ticket in (first, other):
+            self.gov.give_up(ticket, 1)
+        self.gov.set_manual_hold(False)
+        self.assertEqual([one["session"] for one in self.gov.snapshot(1)["gave_up"]], ["x", "y"])
+        light = self.gov.request("normal", "git fetch", "x", 2)
+        self.assertEqual(self.gov.poll(light, 2)["status"], "granted")
+        self.assertEqual(len(self.gov.gave_up), 2)  # The build is still to be done.
+        again = self.gov.request("heavy", "build", "x", 3)
+        self.assertEqual(self.gov.poll(again, 3)["status"], "granted")
+        self.assertEqual([one["session"] for one in self.gov.snapshot(3)["gave_up"]], ["y"])
+
+    def test_says_why_a_heavy_job_waits_on_an_idle_pc(self):
+        for t in (0, 10, 20):
+            ticket = self.gov.request("heavy", "build", "x", t)
+            self.gov.observe(sample(t, cpu=10))
+            self.gov.poll(ticket, t)
+        state = self.gov.snapshot(20)
+        self.assertEqual((state["status"], state["notes"]), ("tight", [["running_many", {"count": 2}]]))
+
+    def test_sessions_seen_lately(self):
+        self.gov.cancel(self.gov.request("normal", "ls", "x", 0, agent="Claude"), 0)
+        self.assertEqual([one["session"] for one in self.gov.snapshot(3600)["idle_sessions"]], ["x"])
+        self.assertEqual(self.gov.snapshot(3601)["idle_sessions"], [])
+        for i in range(200):
+            self.gov.cancel(self.gov.request("normal", "ls", str(i), 0), 0)
+        self.assertLessEqual(len(self.gov._sessions), 50)
 
 
 if __name__ == "__main__":

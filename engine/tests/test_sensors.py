@@ -14,6 +14,7 @@ ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ENGINE)
 
 import sensors  # noqa: E402
+from family import Family  # noqa: E402
 
 LHM_FIXTURE = {"Text": "Sensor", "Children": [{"Text": "PC", "Children": [
     {"Text": "AMD Ryzen 7 5800X", "ImageURL": "images_icon/cpu.png", "Children": [
@@ -41,7 +42,7 @@ class RealSensorsTest(unittest.TestCase):
             start = time.perf_counter()
             sample = self.sensors.read()
             elapsed = time.perf_counter() - start
-            print(f"\nread() took {elapsed * 1000:.1f} ms: {sample}")
+            print(f"\nread() took {elapsed * 1000:.1f} ms")
             self.assertLess(elapsed, 0.05)
             for name in ("cpu", "gpu", "vram", "ram", "commit"):
                 value = getattr(sample, name)
@@ -56,6 +57,14 @@ class RealSensorsTest(unittest.TestCase):
                 self.assertGreaterEqual(proc.count, 1)
                 self.assertTrue(0 <= proc.cpu <= 101, proc)
                 self.assertTrue(0 <= proc.ram_mb < sample.ram_total_gb * 1024, proc)
+                self.assertTrue(0 <= proc.gpu <= 100, proc)
+            self.assertEqual(set(sample.top), {"cpu", "gpu", "ram"})
+            self.assertGreaterEqual(sample.top["ram"].ram_mb, max(p.ram_mb for p in sample.procs))
+
+    def test_family_sees_every_process(self):
+        self.sensors.read()
+        own = os.path.basename(sys.executable).lower()
+        self.assertEqual(self.sensors.family.group_of(os.getpid()), own)
 
     def test_process_record_offsets_match_this_process(self):
         kernel32 = ctypes.WinDLL("kernel32")
@@ -75,7 +84,8 @@ class RealSensorsTest(unittest.TestCase):
         before = cpu_time()
         records = {r[0]: r for r in self.sensors._process_snapshot()}
         after = cpu_time()
-        _, created, used, private, name = records[os.getpid()]
+        _, created, used, private, name, parent = records[os.getpid()]
+        self.assertEqual(parent, os.getppid())
         self.assertEqual(name.lower(), os.path.basename(sys.executable).lower())
         self.assertEqual(created, ticks(times[0]))
         self.assertTrue(before <= used <= after, (before, used, after))
@@ -103,6 +113,7 @@ class SimulatedTest(unittest.TestCase):
             first = simulated.read()
             self.assertEqual((first.cpu, first.gpu_temp, first.ram), (42, 70.5, None))
             self.assertEqual(first.procs, [sensors.Proc("a.exe", 2, 3.5, 100.0)])
+            self.assertEqual(first.top, {"cpu": first.procs[0], "gpu": None, "ram": first.procs[0]})
 
             write('{"cpu": 9')
             time.sleep(0.02)
@@ -113,6 +124,49 @@ class SimulatedTest(unittest.TestCase):
             os.remove(path)
             self.assertEqual(simulated.read().cpu, 42)
             simulated.close()
+
+
+class GroupsTest(unittest.TestCase):
+    """Grouping with made-up processes: nothing is read from the PC."""
+
+    def test_groups_gpu_and_top(self):
+        without_lhm(self)
+        family = Family({11: "chrome.exe --headless"}.get, lambda pid: False, lambda pid: False)
+        real = sensors.Sensors(family=family)
+        self.addCleanup(real.close)
+        self.assertIs(real.family, family)
+        rows = [(0, 0, 0, 0, "Idle", 0),
+                (10, 1, 0, 50 * sensors.MB, "Chrome.exe", 1),
+                (11, 2, 0, 80 * sensors.MB, "Chrome.exe", 1),
+                (12, 3, 0, 10 * sensors.MB, "Chrome.exe", 11),
+                (13, 4, 0, 900 * sensors.MB, "big.exe", 1)]
+        rows += [(20 + i, 5, 0, sensors.MB, "game.exe", 1) for i in range(2)]
+        engines = mock.Mock()
+        engines.read.return_value = {20: 70.0, 21: 60.0, 10: 5.0}
+        real._engines = engines
+        with mock.patch.object(real, "_process_snapshot", return_value=rows), \
+                mock.patch.object(sensors, "TOP_PROCS", 3):
+            procs, top = real._read_procs(None, 1000 * sensors.MB)
+        self.assertEqual([(p.name, p.count) for p in procs], 
+                         [("game.exe", 2), ("big.exe", 1), ("Chrome.exe|agent", 2)])
+        self.assertEqual((top["gpu"].name, top["gpu"].gpu), ("game.exe", 100.0))
+        self.assertEqual(top["ram"].name, "big.exe")
+        self.assertIsNone(top["cpu"])
+
+    def test_gpu_takes_each_process_busiest_engine_type(self):
+        name = "pid_{}_luid_0x0_0x1_phys_0_eng_{}_engtype_{}".format
+        readings = [(name(7, 0, "3D"), 20.0), (name(7, 1, "3D"), 15.0), (name(7, 2, "Copy"), 30.0),
+                    (name(8, 0, "Compute 0"), 4.0), ("_Total", 99.0)]
+        self.assertEqual(sensors.gpu_by_pid(readings), {7: 35.0, 8: 4.0})
+
+    def test_counter_item_layout(self):
+        self.assertEqual(ctypes.sizeof(sensors._CounterItem), 24)
+
+    def test_simulated_gpu_and_top(self):
+        sample = sensors.SimulatedSensors._parse({"procs": [
+            {"name": "a.exe", "cpu": 9}, {"name": "b.exe", "gpu": 40}]})
+        self.assertEqual((sample.top["cpu"].name, sample.top["gpu"].name, sample.top["ram"]),
+                         ("a.exe", "b.exe", None))
 
 
 class LhmTest(unittest.TestCase):
@@ -148,8 +202,16 @@ class LhmRetryTest(unittest.TestCase):
             self.assertEqual(poller._poll_once(), sensors.LHM_RETRY_S)
 
 
+def without_lhm(case):
+    """Closing a real poller can wait 2 s on a refused connection."""
+    patch = mock.patch.object(sensors, "_LhmPoller")
+    patch.start()
+    case.addCleanup(patch.stop)
+
+
 class NvmlRetryTest(unittest.TestCase):
     def setUp(self):
+        without_lhm(self)
         self.sensors = sensors.Sensors()
         self.addCleanup(self.sensors.close)
 
@@ -172,6 +234,9 @@ class NvmlRetryTest(unittest.TestCase):
 
 class CoreTempTest(unittest.TestCase):
     NAME = f"HeadroomTest-{os.getpid()}"
+
+    def setUp(self):
+        without_lhm(self)
 
     def test_layout_matches_the_documented_offsets(self):
         data = sensors._CoreTempData

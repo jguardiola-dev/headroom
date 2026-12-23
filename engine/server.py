@@ -9,8 +9,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from governor import REASONS
+from words import STATES
+
 MAX_BODY = 64 * 1024
 MAX_LABEL = 160
+MAX_AGENT = 40
+MAX_PATH = 1000
 MAX_WAIT_S = 25.0
 RECHECK_S = 0.2
 
@@ -28,11 +33,25 @@ def _text(body, key, default=""):
     return value
 
 
+def _optional(body, key):
+    # A client that could not find the value out may send null rather than leave it out.
+    return "" if body.get(key) is None else _text(body, key)
+
+
 def _wait_s(body):
     value = body.get("wait_s", 0)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise _Reject(400)
     return min(max(float(value), 0.0), MAX_WAIT_S)
+
+
+def _lease_s(body):
+    value = body.get("lease_s")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise _Reject(400)
+    return value
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -106,7 +125,14 @@ class _Handler(BaseHTTPRequestHandler):
             now = time.monotonic()
             self.server.governor.tick(now)
             snapshot = self.server.governor.snapshot(now)
+        snapshot["said"] = " · ".join([
+            self.server.say(STATES[snapshot["status"]]), *self._reasons(snapshot),
+            self.server.say("{running} running · {waiting} queued", running=len(snapshot["running"]),
+                            waiting=len(snapshot["waiting"]))])
         self._send(200, snapshot)
+
+    def _reasons(self, result):
+        return [self.server.say(REASONS[key], **params) for key, params in result["notes"]]
 
     def _post(self, data):
         try:
@@ -125,15 +151,36 @@ class _Handler(BaseHTTPRequestHandler):
             label = _text(body, "label")[:MAX_LABEL]
             session = _text(body, "session")[:MAX_LABEL]
             wait_s = _wait_s(body)
+            agent = _optional(body, "agent")[:MAX_AGENT]
+            call = _optional(body, "call")[:MAX_LABEL]
+            transcript = _optional(body, "transcript")[:MAX_PATH]
+            folder = _optional(body, "folder")[:MAX_PATH]
+            lease_s = _lease_s(body)
             with server.lock:
-                ticket = governor.request(kind, label, session, time.monotonic())
+                ticket = governor.request(kind, label, session, time.monotonic(), agent=agent,
+                                          call=call or None, lease_s=lease_s)
+                is_new = bool(session) and session not in server.sessions
+                if is_new:
+                    server.sessions.add(session)
+            if is_new:
+                try:
+                    server.on_session(session, transcript, folder)
+                except Exception:
+                    pass  # Only the session's name is at stake, never the work.
             self._long_poll(ticket, wait_s, new=True)
         elif self.path == "/wait":
             self._long_poll(_text(body, "ticket", None), _wait_s(body))
+        elif self.path == "/release" and "ticket" not in body and "call" in body:
+            session = _text(body, "session", None)[:MAX_LABEL]
+            call = _text(body, "call", None)[:MAX_LABEL]
+            with server.lock:
+                governor.release_call(session, call, time.monotonic())
+            self._send(200, {"ok": True})
         elif self.path in ("/release", "/cancel"):
             ticket = _text(body, "ticket", None)
             with server.lock:
-                action = governor.release if self.path == "/release" else governor.cancel
+                action = (governor.release if self.path == "/release"
+                          else governor.give_up if body.get("late") is True else governor.cancel)
                 action(ticket, time.monotonic())
             self._send(200, {"ok": True})
         elif self.path == "/renew":
@@ -141,6 +188,14 @@ class _Handler(BaseHTTPRequestHandler):
             with server.lock:
                 renewed = governor.renew(ticket, time.monotonic())
             self._send(200, {"ok": renewed})
+        elif self.path == "/adopt":
+            kind = body.get("kind")
+            if kind not in ("normal", "heavy"):
+                raise _Reject(400)
+            label, session = _text(body, "label")[:MAX_LABEL], _text(body, "session")[:MAX_LABEL]
+            with server.lock:
+                ticket = governor.adopt(kind, label, session, time.monotonic(), _optional(body, "agent")[:MAX_AGENT])
+            self._send(200, {"ok": True, "ticket": ticket})
         elif self.path == "/hold":
             if not isinstance(body.get("on"), bool):
                 raise _Reject(400)
@@ -150,6 +205,18 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/next":
             with server.lock:
                 governor.let_next_through(time.monotonic())
+            self._send(200, {"ok": True})
+        elif self.path == "/first":
+            ticket = _text(body, "ticket", None)
+            with server.lock:
+                governor.bring_first(ticket)
+            self._send(200, {"ok": True})
+        elif self.path == "/prefer":
+            session = _text(body, "session", None)[:MAX_LABEL]
+            if not isinstance(body.get("on"), bool):
+                raise _Reject(400)
+            with server.lock:
+                governor.prefer(session, body["on"])
             self._send(200, {"ok": True})
         elif self.path == "/quit":
             self._send(200, {"ok": True})
@@ -168,9 +235,8 @@ class _Handler(BaseHTTPRequestHandler):
             if self._client_gone():
                 self.close_connection = True
                 # A new ticket's id never reached the client, so nobody else can drop it.
-                if new:
-                    with server.lock:
-                        server.governor.cancel(ticket, time.monotonic())
+                with server.lock:
+                    (server.governor.cancel if new else server.governor.hurry)(ticket, time.monotonic())
                 return
             with server.lock:
                 now = time.monotonic()
@@ -181,6 +247,8 @@ class _Handler(BaseHTTPRequestHandler):
             server.stopping.wait(min(RECHECK_S, deadline - now))
 
         result["ticket"] = ticket
+        if result["status"] == "queued":
+            result["said"] = server.say("queued #{position}", position=result["position"] or "?") + " · " + self._reasons(result)[0]
         granted = result["status"] == "granted"
         if (granted and self._client_gone()) or not self._send(200, result):
             if granted or new:
@@ -201,14 +269,18 @@ class HeadroomServer(ThreadingHTTPServer):
     daemon_threads = True
     # On Windows address reuse would let another process take over the port.
     allow_reuse_address = False
+    request_queue_size = 128  # Many sessions may ask at once.
 
     def __init__(self, governor, lock: threading.RLock, token: str, on_quit=lambda: None,
-                 on_show=lambda: None):
+                 on_show=lambda: None, say=lambda key, **params: key.format(**params), on_session=lambda session, transcript, folder: None):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.governor = governor
         self.lock = lock
         self.token = token.encode("utf-8")
         self.on_quit, self.on_show = on_quit, on_show
+        self.on_session = on_session
+        self.say = say  # puts what the user reads in their language
+        self.sessions = set()  # those already told to on_session
         self.port = self.server_address[1]
         self.stopping = threading.Event()
         self._thread = None

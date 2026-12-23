@@ -1,13 +1,24 @@
 """Defaults, the user's own changes to them, and what must survive a restart."""
 import copy
 import json
+import math
 import os
+import shutil
 import threading
+import time
 from pathlib import Path
 
 DEFAULTS = Path(__file__).resolve().parent / "defaults.json"
 FLOOR = 40
 STEP = {"cpu_temp": 1, "gpu_temp": 1}
+CHOICES = {"language": ("auto", "en", "es")}
+NAME_LISTS = ("auto_limit", "games", "not_games")  # lowercase exe names
+# What a hand-edited value may be, so that no slip leaves the PC unwatched.
+RANGES = {"sample_s": (0.5, 5), "settle_s": (1, 120), "resume_hold_s": (1, 300), "max_heavy": (1, 8),
+          "lease_idle_s": (60, 900), "blind_hold_s": (10, 600), "metric_grace_s": (5, 300), "ticket_idle_s": (30, 120),
+          "stale_s": (6, 60), "away_after_s": (60, 86400), "game_linger_s": (10, 3600), "alert_wait_s": (10, 420),
+          "alert_heat_s": (10, 3600)}
+OPPOSITES = {"games": "not_games", "not_games": "games"}
 
 
 def write_json(path, value):
@@ -16,16 +27,29 @@ def write_json(path, value):
     os.replace(draft, path)
 
 
-def read_json(path):
+def read_json(path, tries=3):
+    """What the file holds, and whether it could be read. One that could not is kept beside it as .bad:
+    the next change writes the file anew."""
+    for left in reversed(range(tries)):
+        try:
+            value = json.loads(path.read_text("utf-8-sig"))
+            if isinstance(value, dict):
+                return value, True
+        except FileNotFoundError:
+            return {}, True
+        except (OSError, ValueError):
+            pass
+        if left:
+            time.sleep(0.1)  # An editor or an antivirus may be at it.
     try:
-        value = json.loads(path.read_text("utf-8-sig"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
+        shutil.copyfile(path, path.with_name(path.name + ".bad"))
+    except OSError:
+        pass
+    return {}, False
 
 
 def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 class Settings:
@@ -35,8 +59,8 @@ class Settings:
         self.config_path = runtime / "config.json"
         self.state_path = runtime / "state.json"
         self._lock = threading.Lock()
-        self.own = read_json(self.config_path)
-        self.state = read_json(self.state_path)
+        self.own, self.is_read = read_json(self.config_path)
+        self.state, _ = read_json(self.state_path)
         self.config = json.loads(DEFAULTS.read_text("utf-8"))
         self._merge(self.own)
 
@@ -44,12 +68,16 @@ class Settings:
         """Takes what is valid. A slip in a hand-edited file must not stop the guard."""
         for key, value in own.items():
             if key != "limits" and _is_number(self.config.get(key)) and _is_number(value) and value > 0:
-                self.config[key] = value
+                low, high = RANGES.get(key, (0, math.inf))
+                self.config[key] = min(high, max(low, value))
             elif isinstance(self.config.get(key), bool) and isinstance(value, bool):
                 self.config[key] = value
-        names = own.get("auto_limit")
-        if isinstance(names, list):
-            self.config["auto_limit"] = sorted({name.lower() for name in names if isinstance(name, str)})
+            elif key in CHOICES and value in CHOICES[key]:
+                self.config[key] = value
+        for key in NAME_LISTS:
+            names = own.get(key)
+            if isinstance(names, list):
+                self.config[key] = sorted({name.lower() for name in names if isinstance(name, str)})
         limits = own.get("limits")
         for name, values in (limits if isinstance(limits, dict) else {}).items():
             if name not in self.config["limits"] or not isinstance(values, dict):
@@ -63,7 +91,10 @@ class Settings:
         """Raises or lowers where holding starts; where it ends moves along with it."""
         limit = self.config["limits"][name]
         gap = limit["pause"] - limit["resume"]
-        pause = min(limit["max"], max(FLOOR, limit["pause"] + direction * STEP.get(name, 5)))
+        step = STEP.get(name, 5)
+        pause = min(limit["max"], max(FLOOR, limit["pause"] + direction * step))
+        if direction < 0 and limit["pause"] == limit["max"]:
+            pause = (limit["max"] - 1) // step * step  # Back to where the last step up began.
         limit["pause"], limit["resume"] = pause, max(1, pause - gap)
         self._keep_limit(name)
 
@@ -90,22 +121,30 @@ class Settings:
         self._keep("max_heavy", min(8, max(1, int(self.config["max_heavy"]) + direction)))
 
     def move_alert_wait(self, direction):
-        self._keep("alert_wait_s", min(600, max(30, self.config["alert_wait_s"] + 30 * direction)))
+        self._keep("alert_wait_s", min(420, max(60, self.config["alert_wait_s"] + 60 * direction)))
 
     def switch(self, key, on):
         self._keep(key, bool(on))
 
-    def switch_auto_limit(self, name, on):
-        others = set(self.config["auto_limit"]) - {name.lower()}
-        self._keep("auto_limit", sorted(others | {name.lower()} if on else others))
+    def choose(self, key, value):
+        if value in CHOICES.get(key, ()):
+            self._keep(key, value)
 
-    def reset(self):
+    def switch_name(self, key, name, on):
+        """Puts a program on one of the name lists, or takes it off."""
+        if on and key in OPPOSITES and name.lower() in self.config[OPPOSITES[key]]:
+            self.switch_name(OPPOSITES[key], name, False)
+        others = set(self.config[key]) - {name.lower()}
+        self._keep(key, sorted(others | {name.lower()} if on else others))
+
+    def switch_auto_limit(self, name, on):
+        self.switch_name("auto_limit", name, on)
+
+    def reset_limits(self):
         """Back to the defaults, inside the dicts that others already hold."""
-        defaults = json.loads(DEFAULTS.read_text("utf-8"))
-        for name, limit in defaults.pop("limits").items():
+        for name, limit in json.loads(DEFAULTS.read_text("utf-8"))["limits"].items():
             self.config["limits"][name].update(limit)
-        self.config.update(defaults)
-        self.own = {}
+        self.own.pop("limits", None)
         write_json(self.config_path, self.own)
 
     def remember(self, key, value):
