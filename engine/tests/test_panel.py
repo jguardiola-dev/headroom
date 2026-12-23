@@ -91,6 +91,8 @@ class PanelTest(unittest.TestCase):
         return lambda: self.governor.poll(ticket, time.monotonic())["status"]
 
     def test_buttons(self):
+        self.settings.config["limits"]["ram"].update(pause=40, resume=30)
+        self.governor.observe(self.sample)
         poll = self.ask()
         self.assertEqual(poll(), "queued")
         self.click("Let the next one through")
@@ -144,7 +146,7 @@ class PanelTest(unittest.TestCase):
         self.ask()()
         self.panel.draw()
         quiet, told = self.tray.shown
-        self.assertEqual(told, "Headroom: Holding new work\nCPU 99% (limit 88%)\n0 running · 1 queued")
+        self.assertEqual(told, "Headroom: Heavy jobs are waiting\nCPU 99% (limit 88%)\n0 running · 1 queued")
         self.panel.minimize(True)
         self.assertEqual(self.tray.shown[0], quiet)
         self.panel.check_alerts()

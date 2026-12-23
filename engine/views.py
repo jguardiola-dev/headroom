@@ -35,7 +35,7 @@ METERS = [
 METER_TIPS = {
     "cpu_temp": "How hot the processor is. Above the limit, the white mark, new work waits until it cools.",
     "gpu_temp": "How hot the graphics card is. Above the limit new work waits. In a game only its safe maximum counts.",
-    "cpu": "How much of the processor is in use. Above the limit new work waits; what is running goes on.",
+    "cpu": "How much of the processor is in use. Above the limit heavy jobs wait; what is running goes on.",
     "gpu": "How much of the graphics card is in use. It is not counted while you play: the game is meant to fill it.",
     "vram": "The graphics card's own memory. When it runs out, games and video stutter.",
     "ram": "Memory in use. When it runs out, Windows moves it to disk and everything crawls.",
@@ -477,7 +477,7 @@ class Views:
             y = self.switch(y, "Start minimized", config["start_minimized"], lambda on: settings.switch("start_minimized", on),
                             "It starts as an icon by the clock, and makes room only when you open it.")
         y = self.switch(y, "Agents in the background", config["background"], lambda on: settings.switch("background", on),
-                        "Agents' work runs with what you leave free, so that the PC stays smooth. Alone, it takes as long as always.")
+                        "Agents' work runs with what you leave free, so the PC stays smooth. A full processor then holds heavy jobs only.")
         y = self.switch(y, "Give way to games", config["game_mode"], lambda on: settings.switch("game_mode", on),
                         "In a game, agents' work uses only spare processor time and one heavy job at once.")
         y = self.switch(y, "Do more when I am away", config["away_boost"], lambda on: settings.switch("away_boost", on),

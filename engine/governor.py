@@ -20,6 +20,8 @@ MAX_LEASE_S = 900
 MAX_AWAY_HEAVY = 8
 # The game fills the graphics card itself, so holding agent work would not help.
 GAME_IGNORED = ("gpu", "vram")
+# Agents' work that yields does no harm to a full processor: only heavy jobs wait for it.
+YIELDED = ("cpu",)
 # A session seen this recently can be given priority even with nothing queued.
 RECENT_S = 3600
 # What a session with priority gains over the others: more, and they would never get a turn.
@@ -68,6 +70,31 @@ class _Ticket:
     first: int = 0  # above 0: brought first, the latest highest
 
 
+class _Hold:
+    """From the first reading at its limit until all have been healthy for a while."""
+
+    def __init__(self):
+        self.is_on = False
+        self.calm_since = None
+        self.last_over = None  # when a reading was last at its limit
+
+    def update(self, over, above, t, calm_s):
+        """Whether it has just ended."""
+        if over:
+            self.is_on = True
+            self.calm_since, self.last_over = None, t
+        elif self.is_on:
+            if above and t - self.last_over < SETTLED_S:
+                self.calm_since = None
+                return False
+            if self.calm_since is None:
+                self.calm_since = t
+            if t - self.calm_since >= calm_s:
+                self.is_on, self.calm_since = False, None
+                return True
+        return False
+
+
 def _unit(name):
     return "°C" if name.endswith("_temp") else "%"
 
@@ -81,15 +108,13 @@ class Governor:
         self._avgs = {name: None for name in self.limits}
         self._seen = {name: None for name in self.limits}
         self._last_t = None
-        self._holding = False
-        self._calm_since = None
+        self._holds = {"heavy": _Hold(), "normal": _Hold()}  # by the kind of job they stop
         self._manual = False
         self._draining = False
         self._last_normal_grant = None
         self._last_heavy_grant = None
         self._game = None
         self._game_open = False
-        self._last_over = None  # when a reading was last at its limit
         self._last_busy = None  # when a heavy job was last running
         self._last_tick = None
         self._away = False
@@ -114,6 +139,11 @@ class Governor:
     def _ignored(self, name):
         return self._game_open and name in GAME_IGNORED
 
+    def _stops(self, name, kind):
+        """Whether a reading matters to a kind of job."""
+        does_yield = self._game is not None or self.cfg.get("background")
+        return not self._ignored(name) and not (kind == "normal" and does_yield and name in YIELDED)
+
     def _marks(self, name):
         """(pause, resume) in force for a reading."""
         limit = self.limits[name]
@@ -135,7 +165,8 @@ class Governor:
         t = sample.t
         # A gap in the data breaks the "continuously calm" requirement.
         if self._last_t is not None and t - self._last_t > self.cfg["stale_s"]:
-            self._calm_since = None
+            for hold in self._holds.values():
+                hold.calm_since = None
         self._last_t = t
 
         for name, limit in self.limits.items():
@@ -156,34 +187,25 @@ class Governor:
                 window.popleft()
             self._avgs[name] = sum(v for _, v in window) / len(window)
 
-        if self._over_pause():
-            self._holding = True
-            self._calm_since, self._last_over = None, t
-        elif self._holding:
-            if self._above_resume() and t - self._last_over < SETTLED_S:
-                self._calm_since = None
-                return
-            if self._calm_since is None:
-                self._calm_since = t
-            if t - self._calm_since >= self.cfg["resume_hold_s"]:
-                self._holding = False
-                self._calm_since = None
+        for kind, hold in self._holds.items():
+            has_ended = hold.update(self._over_pause(kind), self._above_resume(kind), t, self.cfg["resume_hold_s"])
+            if has_ended and kind == "normal":
                 self._start_drain()
 
-    def _over_pause(self):
+    def _over_pause(self, kind="heavy"):
         return [n for n, a in self._avgs.items()
-                if a is not None and not self._ignored(n) and a >= self._marks(n)[0]]
+                if a is not None and self._stops(n, kind) and a >= self._marks(n)[0]]
 
-    def _above_resume(self):
+    def _above_resume(self, kind="heavy"):
         return [n for n, a in self._avgs.items()
-                if a is not None and not self._ignored(n) and a > self._marks(n)[1]]
+                if a is not None and self._stops(n, kind) and a > self._marks(n)[1]]
 
     def _blind(self, t):
         return self._last_t is None or t - self._last_t > self.cfg["stale_s"]
 
-    def _blind_holding(self, t):
+    def _blind_holding(self, t, kind="normal"):
         """Readings stopped while holding, too recently to assume the load has gone."""
-        return (self._holding and self._blind(t)
+        return (self._holds[kind].is_on and self._blind(t)
                 and t - self._last_t <= self.cfg["blind_hold_s"])
 
     # -- tickets
@@ -232,10 +254,10 @@ class Governor:
         if self._manual:
             return [("paused", {})]
         blind = self._blind(t)
-        if self._blind_holding(t):
+        if self._blind_holding(t, item.kind):
             return [("blind_hold", {})]
-        if self._holding and not blind:
-            return self._hold_reasons(t)
+        if self._holds[item.kind].is_on and not blind:
+            return self._hold_reasons(t, item.kind)
         if item.kind == "normal":
             if blind or not self._draining:
                 return []
@@ -250,7 +272,7 @@ class Governor:
         running = len(self._running())
         if running:
             self._last_busy = t
-        since = max(item.created, self._last_busy or item.created, self._last_over or item.created)
+        since = max(item.created, self._last_busy or item.created, self._holds["heavy"].last_over or item.created)
         # With memory settled at 80 % no job would ever start: one at a time may.
         if above and (running or t - since < SETTLED_S):
             reasons.extend(self._headroom_reason(n) for n in above)
@@ -400,16 +422,17 @@ class Governor:
         return self._reading_reason("headroom", name, math.ceil(self._avgs[name]),
                                     "need", self._marks(name)[1])
 
-    def _hold_reasons(self, t):
-        over = self._over_pause()
+    def _hold_reasons(self, t, kind):
+        over = self._over_pause(kind)
         if over:
             return [self._limit_reason(n) for n in over]
-        above = self._above_resume()
+        above = self._above_resume(kind)
         if above:
             return [self._headroom_reason(n) for n in above]
         left = self.cfg["resume_hold_s"]
-        if self._calm_since is not None:
-            left -= t - self._calm_since
+        calm_since = self._holds[kind].calm_since
+        if calm_since is not None:
+            left -= t - calm_since
         return [("steady", {"seconds": max(1, math.ceil(left))})]
 
     def snapshot(self, t):
@@ -418,10 +441,16 @@ class Governor:
             status, reasons = "manual", [("paused", {})]
         elif self._blind_holding(t):
             status, reasons = "holding", [("blind_hold", {})]
+        elif self._blind_holding(t, "heavy"):
+            status, reasons = "tight", [("blind_hold", {})]
         elif blind:
             status, reasons = "blind", [("no_data", {})]
-        elif self._holding:
-            status, reasons = "holding", self._hold_reasons(t)
+        elif self._holds["normal"].is_on:
+            # With only heavy jobs in line, what they wait for: it may be the processor too.
+            is_all_heavy = self._waiting("heavy") and not self._waiting("normal")
+            status, reasons = "holding", self._hold_reasons(t, "heavy" if is_all_heavy else "normal")
+        elif self._waiting("heavy") and self._holds["heavy"].is_on:
+            status, reasons = "tight", self._hold_reasons(t, "heavy")
         elif self._waiting("heavy") and self._above_resume():
             status = "tight"
             reasons = [self._headroom_reason(n) for n in self._above_resume()]

@@ -3,12 +3,13 @@
 # Headroom
 
 An icon by the clock. It opens a strip on the right edge of the rightmost screen with
-CPU and GPU heat, CPU, GPU, memory and the heaviest programs. While any of them is over its limit,
-new work Claude Code wants to start is queued. Once readings have been back to
+CPU and GPU heat, CPU, GPU, memory and the heaviest programs. While any of them is over
+its limit, new work Claude Code wants to start is queued: a full processor holds only
+the heavy jobs, and the others hold all of it. Once readings have been back to
 healthy for a few seconds, the queue is released a job at a time. Agents' work always
 gives way to what you are doing, and to games most of all.
 
-<img src="docs/panel.png" width="252" alt="The panel holding new work while the CPU is full">
+<img src="docs/panel.png" width="252" alt="The panel with two heavy jobs waiting while the CPU is full">
 
 ## Install
 
@@ -52,9 +53,12 @@ line says so.
 
 What agents started runs a step below normal priority. The processor serves what you
 are using first, so video and windows stay smooth while a build fills it, and with
-nothing else to do the build takes as long as ever. Programs with a window of their own
-keep theirs, whoever opened them, except browsers that a tool drives. All of it is
-given back when the panel closes, or the next time it opens if it was forced to close.
+nothing else to do the build takes as long as ever. That is why a full processor holds
+only heavy jobs. With this option off, it holds everything unless you are playing.
+
+Programs with a window of their own keep their priority, whoever opened them, except
+browsers that a tool drives. All of it is given back when the panel closes, or the next
+time it opens if it was forced to close.
 
 ## Games
 

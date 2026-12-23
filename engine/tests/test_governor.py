@@ -438,6 +438,62 @@ class LongRunTest(unittest.TestCase):
                     granted[ticket] = t
         return granted
 
+    def test_a_full_processor_holds_heavy_jobs_only(self):
+        heavy, normal = self.gov.request("heavy", "a", "x", 0.0), self.gov.request("normal", "b", "x", 0.0)
+        self.run_for(0, 20, cpu=100)
+        self.assertEqual(self.gov.poll(normal, 19.0)["status"], "granted")
+        self.assertIn("CPU 100%", self.gov.poll(heavy, 19.0)["reasons"][0])
+        state = self.gov.snapshot(19.0)
+        self.assertEqual((state["status"], state["metrics"]["cpu"]["over"]), ("tight", True))
+        self.gov.cancel(heavy, 19.0)
+        self.assertEqual(self.gov.snapshot(19.0)["status"], "ok")
+
+    def test_memory_and_heat_hold_everything_and_let_go_apart(self):
+        for reading in ({"ram": 95}, {"cpu_temp": 95}, {"gpu": 99}):
+            self.gov = Governor(DEFAULTS)
+            jobs = [self.gov.request(kind, "a", "x", 0.0) for kind in ("heavy", "normal", "normal")]
+            self.assertEqual(self.run_for(0, 30, jobs, cpu=100, **reading), {})
+            self.assertEqual(self.gov.snapshot(29.0)["status"], "holding")
+            # The processor stays full: the light ones go, one a second.
+            granted = self.run_for(30, 60, jobs, cpu=100)
+            self.assertEqual(list(granted), jobs[1:])
+            self.assertEqual(granted[jobs[2]] - granted[jobs[1]], 1)
+            self.assertEqual(self.gov.snapshot(89.0)["status"], "tight")
+            self.assertIn(jobs[0], self.run_for(90, 60, jobs[:1], cpu=10))
+
+    def test_agents_that_do_not_yield_are_held_by_the_processor(self):
+        self.gov = Governor({**DEFAULTS, "background": False})
+        job = self.gov.request("normal", "a", "x", 0.0)
+        self.assertEqual(self.run_for(0, 20, [job], cpu=100), {})
+        self.gov.set_mode("Some Game", False)  # In a game they do.
+        self.assertIn(job, self.run_for(20, 20, [job], cpu=100))
+
+    def test_readings_that_stop_while_the_processor_was_full(self):
+        self.run_for(0, 20, cpu=100)
+        heavy, normal = self.gov.request("heavy", "a", "x", 20.0), self.gov.request("normal", "b", "x", 20.0)
+        t = 19.0 + DEFAULTS["stale_s"] + 5
+        self.assertEqual([self.gov.poll(job, t)["status"] for job in (heavy, normal)], ["queued", "granted"])
+        self.assertEqual(self.gov.snapshot(t)["status"], "tight")
+        self.gov.cancel(heavy, t)
+        self.assertEqual(self.gov.snapshot(t)["status"], "tight")  # The next heavy one would wait.
+        self.assertEqual(self.gov.snapshot(20.0 + DEFAULTS["blind_hold_s"])["status"], "blind")
+
+    def test_all_that_a_heavy_job_waits_for_is_told(self):
+        self.gov.request("heavy", "a", "x", 0.0)
+        self.run_for(0, 20, cpu=100, ram=95)
+        self.assertEqual([params["metric"] for _, params in self.gov.snapshot(19.0)["notes"]], ["cpu", "ram"])
+        self.gov.request("normal", "b", "x", 19.0)
+        self.assertEqual([params["metric"] for _, params in self.gov.snapshot(19.0)["notes"]], ["ram"])
+
+    def test_the_option_changes_during_a_hold(self):
+        cfg = {**DEFAULTS, "background": False}
+        self.gov = Governor(cfg)
+        jobs = [self.gov.request("normal", "a", "x", 0.0) for _ in range(2)]
+        self.assertEqual(self.run_for(0, 20, jobs, cpu=100), {})
+        cfg["background"] = True
+        granted = self.run_for(20, 20, jobs, cpu=100)
+        self.assertEqual(granted[jobs[1]] - granted[jobs[0]], 1)
+
     def test_the_pc_slept(self):
         self.gov.observe(sample(0.0))
         self.gov.tick(0.0)

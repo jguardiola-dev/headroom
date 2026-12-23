@@ -61,8 +61,8 @@ ES = {
         "Lo caliente que está el procesador. Por encima del límite, la marca blanca, el trabajo nuevo espera a que se enfríe.",
     "How hot the graphics card is. Above the limit new work waits. In a game only its safe maximum counts.":
         "Lo caliente que está la gráfica. Por encima del límite, el trabajo nuevo espera. En un juego solo cuenta su máximo seguro.",
-    "How much of the processor is in use. Above the limit new work waits; what is running goes on.":
-        "Cuánto procesador se está usando. Por encima del límite, el trabajo nuevo espera; lo que ya está en marcha sigue.",
+    "How much of the processor is in use. Above the limit heavy jobs wait; what is running goes on.":
+        "Cuánto procesador se está usando. Por encima del límite, los trabajos pesados esperan; lo que ya está en marcha sigue.",
     "How much of the graphics card is in use. It is not counted while you play: the game is meant to fill it.":
         "Cuánta gráfica se está usando. Mientras juegas no cuenta: lo normal es que el juego la llene.",
     "The graphics card's own memory. When it runs out, games and video stutter.":
@@ -109,8 +109,8 @@ ES = {
         "Frenar: la mitad de sus hilos cuando la CPU está llena o caliente. Juego: cederle el paso cuando esté delante.",
     "Holds this agent's commands too, by adding a hook to its settings. Turning it off removes it.":
         "Retiene también los comandos de este agente, añadiendo una línea a su configuración. Al apagarlo se quita.",
-    "Agents' work runs with what you leave free, so that the PC stays smooth. Alone, it takes as long as always.":
-        "Los agentes trabajan con lo que tú dejas libre, y el PC va fluido. Si no usas nada más, tardan lo mismo.",
+    "Agents' work runs with what you leave free, so the PC stays smooth. A full processor then holds heavy jobs only.":
+        "Los agentes trabajan con lo que tú dejas libre y el PC va fluido. Así, un procesador lleno solo retiene los trabajos pesados.",
     # Reasons
     "paused by you": "pausado por ti", "sensor readings stopped": "los sensores han dejado de responder", "no sensor data": "sin datos de los sensores",
     "releasing the queue one at a time": "soltando la cola de uno en uno", "letting the last job settle": "esperando a ver cuánto ocupa el último",
