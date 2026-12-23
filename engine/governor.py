@@ -22,6 +22,20 @@ MAX_AWAY_HEAVY = 8
 GAME_IGNORED = ("gpu", "vram")
 # Agents' work that yields does no harm to a full processor: only heavy jobs wait for it.
 YIELDED = ("cpu",)
+# However full, these slow the PC down and no more. Full memory or heat can bring it to a stop.
+HARMLESS = ("cpu", "gpu")
+# What a job takes and keeps. Heat goes up and down by itself.
+FILLABLE = ("ram", "commit", "vram")
+# How many times slower small jobs start as those get close to their safe maximum.
+SLOWEST = 6
+# The next one goes once the last has had this long to show what it takes, if memory
+# has not risen by more than this since the first of those still running.
+WATCH_S = 20
+RISE = 1.0
+# It may be another program that makes them rise: after this long one goes all the same,
+# while there is room for what it may take.
+PATIENCE_S = 120
+ROOMY = 0.35
 # A session seen this recently can be given priority even with nothing queued.
 RECENT_S = 3600
 # What a session with priority gains over the others: more, and they would never get a turn.
@@ -68,6 +82,7 @@ class _Ticket:
     call: str = None
     lease_s: float = None  # None: the configured lease
     first: int = 0  # above 0: brought first, the latest highest
+    before: dict | None = None  # the lowest memory since it started, if it did during a hold
 
 
 class _Hold:
@@ -75,13 +90,15 @@ class _Hold:
 
     def __init__(self):
         self.is_on = False
+        self.since = None  # when it began
         self.calm_since = None
         self.last_over = None  # when a reading was last at its limit
 
     def update(self, over, above, t, calm_s):
         """Whether it has just ended."""
         if over:
-            self.is_on = True
+            if not self.is_on:
+                self.is_on, self.since = True, t
             self.calm_since, self.last_over = None, t
         elif self.is_on:
             if above and t - self.last_over < SETTLED_S:
@@ -187,10 +204,19 @@ class Governor:
                 window.popleft()
             self._avgs[name] = sum(v for _, v in window) / len(window)
 
+        memory = self._memory()
+        for item in self._tickets.values():
+            if item.before is not None:  # What the one before it held may still be going down.
+                item.before = {name: min(level, memory.get(name, level)) for name, level in item.before.items()}
         for kind, hold in self._holds.items():
+            was_on = hold.is_on
             has_ended = hold.update(self._over_pause(kind), self._above_resume(kind), t, self.cfg["resume_hold_s"])
             if has_ended and kind == "normal":
                 self._start_drain()
+            if kind == "normal" and hold.is_on and not was_on:
+                for item in self._tickets.values():
+                    if item.before is not None:  # From an earlier hold: what matters is this one.
+                        item.before = memory
 
     def _over_pause(self, kind="heavy"):
         return [n for n, a in self._avgs.items()
@@ -257,7 +283,8 @@ class Governor:
         if self._blind_holding(t, item.kind):
             return [("blind_hold", {})]
         if self._holds[item.kind].is_on and not blind:
-            return self._hold_reasons(t, item.kind)
+            is_next = item.kind == "normal" and self._waiting("normal")[0] is item
+            return [] if is_next and self._trickles(t) else self._hold_reasons(t, item.kind)
         if item.kind == "normal":
             if blind or not self._draining:
                 return []
@@ -286,6 +313,43 @@ class Governor:
             reasons.append(("behind", {}))
         return reasons
 
+    def _danger(self):
+        """How far memory and heat are from their limits, 0, to their safe maximums, 1."""
+        shares = [0.0]
+        for name, avg in self._risks().items():
+            most = self.limits[name]["max"]
+            if avg >= most:
+                return 1.0
+            # With a limit moved up to the maximum, the way there is as long as ever.
+            low = min(self._marks(name)[0], most - (5 if name.endswith("_temp") else 13))
+            shares.append((avg - low) / (most - low))
+        return max(shares)
+
+    def _risks(self):
+        """The readings that can bring the PC to a stop."""
+        return {name: avg for name, avg in self._avgs.items()
+                if avg is not None and name not in HARMLESS and self._stops(name, "normal")}
+
+    def _memory(self):
+        return {name: level for name, level in self._risks().items() if name in FILLABLE}
+
+    def _trickles(self, t):
+        """During a hold, whether it is time for one more normal job. Held for good they would
+        stop the agents for as long as it lasts, and some of them are what would end it."""
+        since = self._holds["normal"].since
+        if self._last_normal_grant is not None:
+            since = max(since, self._last_normal_grant)
+        danger = self._danger()
+        started = [i for i in self._tickets.values() if i.before is not None and i.granted is not None]
+        if started:
+            before, now = min(started, key=lambda i: i.granted).before, self._memory()
+            passed = t - max(i.granted for i in started)
+            has_risen = any(now[name] - level > RISE for name, level in before.items() if name in now)
+            if passed < WATCH_S or has_risen and (passed < PATIENCE_S or danger > ROOMY):
+                return False
+        # What they add shows up in the readings, so the fuller it gets the slower they go.
+        return danger < 1 and t - since >= self.cfg["trickle_s"] * (1 + (SLOWEST - 1) * danger ** 3)
+
     def _grant(self, item, t):
         item.granted = item.renewed = t
         self.granted_total += 1
@@ -296,6 +360,8 @@ class Governor:
             self._last_heavy_grant = t
         else:
             self._last_normal_grant = t
+            if self._holds["normal"].is_on:
+                item.before = self._memory()
             self._end_drain_if_empty()
 
     def _place(self, item):
@@ -392,6 +458,11 @@ class Governor:
         if slept > SLEPT_S:  # Nobody could give a sign of life: the time does not count.
             if self._last_t is not None:  # Nor were there readings: they are about to come.
                 self._last_t = min(t, self._last_t + slept)
+            if self._last_normal_grant is not None:
+                self._last_normal_grant = min(t, self._last_normal_grant + slept)
+            for hold in self._holds.values():
+                if hold.since is not None:
+                    hold.since = min(t, hold.since + slept)
             for item in self._tickets.values():
                 item.created, item.polled = min(t, item.created + slept), min(t, item.polled + slept)
                 if item.granted is not None:
@@ -491,4 +562,4 @@ class Governor:
                 "waiting": waiting, "running": running, "granted_total": self.granted_total,
                 "held_total": self.held_total, "mode": {"game": self._game, "away": self._away},
                 "max_heavy": self._max_heavy(), "preferred": sorted(self.preferred),
-                "idle_sessions": idle, "gave_up": [{**one, "ago_s": max(0.0, t - one["at"])} for one in self.gave_up.values()]}
+                "idle_sessions": idle, "is_critical": self._danger() >= 1, "gave_up": [{**one, "ago_s": max(0.0, t - one["at"])} for one in self.gave_up.values()]}

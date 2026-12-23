@@ -1,5 +1,5 @@
 {
   "name": "headroom",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Side panel for heat, CPU, GPU, memory and heavy jobs that queues coding agents' new work until the PC has headroom"
 }

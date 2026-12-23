@@ -450,19 +450,91 @@ class LongRunTest(unittest.TestCase):
 
     def test_memory_and_heat_hold_everything_and_let_go_apart(self):
         for reading in ({"ram": 95}, {"cpu_temp": 95}, {"gpu": 99}):
-            self.gov = Governor(DEFAULTS)
+            self.gov = Governor({**DEFAULTS, "trickle_s": 600})
             jobs = [self.gov.request(kind, "a", "x", 0.0) for kind in ("heavy", "normal", "normal")]
-            self.assertEqual(self.run_for(0, 30, jobs, cpu=100, **reading), {})
-            self.assertEqual(self.gov.snapshot(29.0)["status"], "holding")
+            self.assertEqual(self.run_for(0, 10, jobs, cpu=100, **reading), {})
+            self.assertEqual(self.gov.snapshot(9.0)["status"], "holding")
             # The processor stays full: the light ones go, one a second.
-            granted = self.run_for(30, 60, jobs, cpu=100)
+            granted = self.run_for(10, 60, jobs, cpu=100)
             self.assertEqual(list(granted), jobs[1:])
             self.assertEqual(granted[jobs[2]] - granted[jobs[1]], 1)
-            self.assertEqual(self.gov.snapshot(89.0)["status"], "tight")
-            self.assertIn(jobs[0], self.run_for(90, 60, jobs[:1], cpu=10))
+            self.assertEqual(self.gov.snapshot(69.0)["status"], "tight")
+            self.assertIn(jobs[0], self.run_for(70, 60, jobs[:1], cpu=10))
+
+    def test_small_jobs_trickle_during_a_hold(self):
+        heavy = self.gov.request("heavy", "a", "x", 0.0)
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(4)]
+        granted = {}
+        for now in range(35):
+            granted.update(self.run_for(now, 1, [job for job in (heavy, *jobs) if job not in granted], ram=85))
+            for job in granted:
+                self.gov.release(job, float(now))
+        self.assertEqual([granted.get(job) for job in (heavy, *jobs)], [None, 10, 20, 30, None])
+        # At a level that can bring the PC to a stop, none.
+        self.assertEqual(self.run_for(35, 100, [heavy, jobs[3]], ram=99), {})
+        self.assertTrue(self.gov.snapshot(134.0)["is_critical"])
+        self.assertIn(jobs[3], self.run_for(135, 5, [jobs[3]], ram=86))
+        self.gov.release(jobs[3], 139.0)
+        # One that comes when none has gone for a while does not wait.
+        self.run_for(140, 60, ram=86)
+        self.assertEqual(self.gov.poll(self.gov.request("normal", "c", "x", 199.0), 199.0)["status"], "granted")
+
+    def test_no_more_go_while_those_that_went_fill_the_memory(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(3)]
+        self.assertEqual(list(self.run_for(0, 15, jobs, ram=86)), jobs[:1])
+        self.assertEqual(self.run_for(15, 60, jobs, ram=88), {jobs[0]: 15})
+        self.gov.release(jobs[0], 75.0)
+        self.assertEqual(self.run_for(75, 5, jobs[1:], ram=88), {jobs[1]: 75})
+        # Still running, but it takes nothing more: the next has its turn.
+        self.assertEqual(self.run_for(80, 25, jobs[1:], ram=88), {jobs[1]: 80, jobs[2]: 95})
+
+    def test_only_memory_of_this_hold_counts_as_a_rise(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(3)]
+        self.assertEqual(list(self.run_for(0, 12, jobs, ram=88, cpu_temp=50)), jobs[:1])
+        self.assertEqual(self.run_for(12, 20, jobs[1:], ram=88, cpu_temp=60), {jobs[1]: 31})
+        self.gov.cancel(jobs[2], 31.0)
+        self.run_for(32, 30, ram=60)
+        self.assertEqual(self.gov.snapshot(61.0)["status"], "ok")
+        late = self.gov.request("normal", "c", "x", 62.0)
+        self.gov.observe(sample(62.0, ram=99))
+        self.assertIn(late, self.run_for(62, 25, [late], ram=86))
+
+    def test_a_rise_that_may_be_of_others_does_not_stop_them_for_good(self):
+        for ram, is_let in ((89, True), (93, False)):
+            self.gov = Governor(DEFAULTS)
+            jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+            first = self.run_for(0, 12, jobs, ram=86)[jobs[0]]
+            went = {}
+            for now in range(12, 200):
+                self.gov.renew(jobs[0], float(now))
+                if not went:
+                    went = self.run_for(now, 1, jobs[1:], ram=ram)
+            self.assertEqual(went, {jobs[1]: first + 120} if is_let else {})
+
+    def test_a_limit_at_the_maximum_slows_down_all_the_same(self):
+        cfg = json.loads(json.dumps(DEFAULTS))
+        cfg["limits"]["ram"].update(pause=98, resume=80)
+        self.gov = Governor(cfg)
+        self.run_for(0, 5, ram=99)
+        job = self.gov.request("normal", "a", "x", 5.0)
+        self.assertGreater(self.run_for(5, 90, [job], ram=97)[job], 45)
+
+    def test_the_fuller_the_slower(self):
+        waits = []
+        for ram in (86, 90, 94, 97):
+            self.gov = Governor(DEFAULTS)
+            job = self.gov.request("normal", "a", "x", 0.0)
+            waits.append(self.run_for(0, 90, [job], ram=ram)[job])
+        self.assertEqual(waits, [11, 13, 27, 50])
+
+    def test_what_trickles_by_reading(self):
+        for reading, value, is_let in (("gpu", 100, True), ("cpu_temp", 87, True), ("cpu_temp", 91, False), ("commit", 98, False)):
+            self.gov = Governor(DEFAULTS)
+            job = self.gov.request("normal", "a", "x", 0.0)
+            self.assertEqual(job in self.run_for(0, 60, [job], **{reading: value}), is_let, reading)
 
     def test_agents_that_do_not_yield_are_held_by_the_processor(self):
-        self.gov = Governor({**DEFAULTS, "background": False})
+        self.gov = Governor({**DEFAULTS, "background": False, "trickle_s": 600})
         job = self.gov.request("normal", "a", "x", 0.0)
         self.assertEqual(self.run_for(0, 20, [job], cpu=100), {})
         self.gov.set_mode("Some Game", False)  # In a game they do.
@@ -486,7 +558,7 @@ class LongRunTest(unittest.TestCase):
         self.assertEqual([params["metric"] for _, params in self.gov.snapshot(19.0)["notes"]], ["ram"])
 
     def test_the_option_changes_during_a_hold(self):
-        cfg = {**DEFAULTS, "background": False}
+        cfg = {**DEFAULTS, "background": False, "trickle_s": 600}
         self.gov = Governor(cfg)
         jobs = [self.gov.request("normal", "a", "x", 0.0) for _ in range(2)]
         self.assertEqual(self.run_for(0, 20, jobs, cpu=100), {})
@@ -523,9 +595,9 @@ class LongRunTest(unittest.TestCase):
 
     def test_a_peak_does_not_hold_for_ever_what_settles_under_the_limit(self):
         self.run_for(0, 10, ram=95)
-        job = self.gov.request("normal", "a", "x", 10.0)
-        self.assertEqual(self.run_for(10, 60, [job], ram=80), {})
-        self.assertIn(job, self.run_for(70, 90, [job], ram=80))
+        self.run_for(10, 60, ram=80)
+        self.assertEqual(self.gov.snapshot(69.0)["status"], "holding")
+        self.run_for(70, 90, ram=80)
         self.assertEqual(self.gov.snapshot(160.0)["status"], "ok")
 
     def test_priority_leaves_a_turn_for_the_others(self):

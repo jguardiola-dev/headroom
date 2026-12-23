@@ -53,7 +53,8 @@ CHART_MINUTES = 180
 MEANINGS = {
     "ok": "Nothing is being held.",
     "tight": "Only heavy jobs wait: builds, tests, installs... The rest goes on.",
-    "holding": "The agents start nothing new until it goes down. What is running goes on.",
+    "holding": "Heavy jobs wait until it goes down. Small ones start one at a time, spaced out. What is running goes on.",
+    "critical": "The agents start nothing new until it goes down. What is running goes on.",
     "manual": "The agents start nothing new until you resume.",
     "blind": "Without readings there is no way to know how loaded the PC is.",
 }
@@ -408,7 +409,8 @@ class Views:
             y = s.rule(y + 2)
         title, color = STATES[state["status"]]
         y = s.text(PAD, y, self.say(title), size=13, weight="bold", color=color, width=wide) + 2
-        for text in [*self.reasons(state), self.say(MEANINGS[state["status"]])]:
+        meaning = "critical" if state["status"] == "holding" and (state["is_critical"] or ["blind_hold", {}] in state["notes"]) else state["status"]
+        for text in [*self.reasons(state), self.say(MEANINGS[meaning])]:
             y = s.text(PAD, y, text, color=INK_2, width=wide) + 1
         y += 10
         told = state["notes"] + [note for one in state["gave_up"] for note in one["notes"]]

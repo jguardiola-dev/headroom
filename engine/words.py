@@ -49,6 +49,8 @@ ES = {
     "These did not run. Tell the agent to carry on in each conversation:": "Esto no se ejecutó. Dile al agente que siga en cada conversación:",
     "Nothing is being held.": "No se está reteniendo nada.",
     "Only heavy jobs wait: builds, tests, installs... The rest goes on.": "Solo esperan los trabajos pesados: compilar, probar, instalar... Lo demás sigue.",
+    "Heavy jobs wait until it goes down. Small ones start one at a time, spaced out. What is running goes on.":
+        "Los trabajos pesados esperan a que baje. Los pequeños pasan de uno en uno, espaciados. Lo que está en marcha sigue.",
     "The agents start nothing new until it goes down. What is running goes on.": "Los agentes no empiezan nada nuevo hasta que baje. Lo que está en marcha sigue.",
     "The agents start nothing new until you resume.": "Los agentes no empiezan nada nuevo hasta que reanudes.",
     "Without readings there is no way to know how loaded the PC is.": "Sin lecturas no hay forma de saber lo cargado que va el PC.",

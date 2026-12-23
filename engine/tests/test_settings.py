@@ -1,6 +1,7 @@
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -9,7 +10,7 @@ sys.path.insert(0, str(ENGINE))
 
 from alerts import Alerts  # noqa: E402
 from sensors import Proc, Sample  # noqa: E402
-from settings import Settings  # noqa: E402
+from settings import Settings, write_json  # noqa: E402
 
 
 class SettingsTest(unittest.TestCase):
@@ -79,6 +80,15 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual([config[key] for key in ("sample_s", "lease_idle_s", "stale_s", "max_heavy")], [5, 60, 6, 8])
         (self.runtime / "config.json").write_text('{"sample_s": Infinity}', "utf-8")
         self.assertEqual(Settings(self.runtime).config["sample_s"], 1.0)
+
+    def test_a_file_in_use_for_an_instant_is_written_all_the_same(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "state.json"
+            path.write_text("{}", "utf-8")
+            reader = open(path)
+            threading.Timer(0.03, reader.close).start()
+            write_json(path, {"a": 1})
+            self.assertEqual(json.loads(path.read_text("utf-8")), {"a": 1})
 
     def test_an_older_auto_limit_keeps_meaning_the_users_own_group(self):
         self.write({"auto_limit": ["chrome.exe"]})

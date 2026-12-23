@@ -21,7 +21,7 @@ from governor import Governor  # noqa: E402
 TOKEN = "test-token"
 CFG = {"settle_s": 0, "resume_hold_s": 0.1, "max_heavy": 2, "lease_idle_s": 90, "blind_hold_s": 120, "metric_grace_s": 45,
        "ticket_idle_s": 40, "stale_s": 10,
-       "limits": {"ram": {"pause": 85, "resume": 78, "avg_s": 0}}}
+       "limits": {"ram": {"pause": 85, "resume": 78, "avg_s": 0, "max": 98}}, "trickle_s": 10}
 
 
 class ServerTest(unittest.TestCase):

@@ -1,6 +1,7 @@
 {
   "sample_s": 1.0,
   "settle_s": 6,
+  "trickle_s": 10,
   "resume_hold_s": 8,
   "max_heavy": 2,
   "lease_idle_s": 90,

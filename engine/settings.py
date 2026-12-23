@@ -14,7 +14,7 @@ STEP = {"cpu_temp": 1, "gpu_temp": 1}
 CHOICES = {"language": ("auto", "en", "es")}
 NAME_LISTS = ("auto_limit", "games", "not_games")  # lowercase exe names
 # What a hand-edited value may be, so that no slip leaves the PC unwatched.
-RANGES = {"sample_s": (0.5, 5), "settle_s": (1, 120), "resume_hold_s": (1, 300), "max_heavy": (1, 8),
+RANGES = {"sample_s": (0.5, 5), "settle_s": (1, 120), "trickle_s": (5, 600), "resume_hold_s": (1, 300), "max_heavy": (1, 8),
           "lease_idle_s": (60, 900), "blind_hold_s": (10, 600), "metric_grace_s": (5, 300), "ticket_idle_s": (30, 120),
           "stale_s": (6, 60), "away_after_s": (60, 86400), "game_linger_s": (10, 3600), "alert_wait_s": (10, 420),
           "alert_heat_s": (10, 3600)}
@@ -24,7 +24,14 @@ OPPOSITES = {"games": "not_games", "not_games": "games"}
 def write_json(path, value):
     draft = path.with_suffix(".tmp")
     draft.write_text(json.dumps(value, indent=2), "utf-8")
-    os.replace(draft, path)
+    for left in reversed(range(5)):
+        try:
+            os.replace(draft, path)
+            return
+        except PermissionError:  # Another program is reading it: it takes an instant.
+            if not left:
+                raise
+            time.sleep(0.02)
 
 
 def read_json(path, tries=3):

@@ -5,9 +5,9 @@
 An icon by the clock. It opens a strip on the right edge of the rightmost screen with
 CPU and GPU heat, CPU, GPU, memory and the heaviest programs. While any of them is over
 its limit, new work Claude Code wants to start is queued: a full processor holds only
-the heavy jobs, and the others hold all of it. Once readings have been back to
-healthy for a few seconds, the queue is released a job at a time. Agents' work always
-gives way to what you are doing, and to games most of all.
+the heavy jobs, and with the others small ones still go, a few seconds apart. Once
+readings have been back to healthy for a few seconds, the queue is released a job at a
+time. Agents' work always gives way to what you are doing, and to games most of all.
 
 <img src="docs/panel.png" width="252" alt="The panel with two heavy jobs waiting while the CPU is full">
 
@@ -32,6 +32,11 @@ in sight.
 - Heavy jobs (builds, tests, installs...) also need clear headroom, and two run at
   once at most. One left running in the background counts for 90 seconds. When memory
   or another reading settles just under its limit, one at a time still runs.
+- The rest, such as a small script, waits only for memory, heat and the GPU, and one
+  still goes every 10 seconds (`trickle_s` in the settings), so that agents are slowed
+  down and not stopped. The closer memory gets to 98 %, or heat to its safe maximum, the
+  slower they go, down to one a minute, and there none does. They also go slower while
+  those that went make it rise.
 - Reading commands (`ls`, `git status`, `grep`...), web requests (`curl`...), changes to
   single files (`cp`, `rm`, `sed`...) and the usual ones that stop a process (`kill`,
   `taskkill`, `docker stop`...) are never held.
@@ -58,7 +63,8 @@ line says so.
 What agents started runs a step below normal priority. The processor serves what you
 are using first, so video and windows stay smooth while a build fills it, and with
 nothing else to do the build takes as long as ever. That is why a full processor holds
-only heavy jobs. With this option off, it holds everything unless you are playing.
+only heavy jobs. With this option off, small ones wait for it too and go a few seconds
+apart, unless you are playing.
 
 Programs with a window of their own keep their priority, whoever opened them, except
 browsers that a tool drives. All of it is given back when the panel closes, or the next
