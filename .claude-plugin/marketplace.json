@@ -1,0 +1,5 @@
+{
+  "name": "headroom",
+  "owner": { "name": "jguardiola-dev" },
+  "plugins": [{ "name": "headroom", "source": "./" }]
+}

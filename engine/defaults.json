@@ -1,0 +1,26 @@
+{
+  "sample_s": 1.0,
+  "settle_s": 6,
+  "resume_hold_s": 8,
+  "max_heavy": 2,
+  "lease_idle_s": 90,
+  "blind_hold_s": 120,
+  "metric_grace_s": 45,
+  "ticket_idle_s": 40,
+  "stale_s": 10,
+  "always_visible": true,
+  "start_minimized": false,
+  "alert_sound": true,
+  "auto_limit": [],
+  "alert_wait_s": 60,
+  "alert_heat_s": 30,
+  "limits": {
+    "cpu": {"pause": 88, "resume": 70, "avg_s": 10, "max": 98},
+    "cpu_temp": {"pause": 85, "resume": 76, "avg_s": 3, "max": 90},
+    "gpu": {"pause": 95, "resume": 80, "avg_s": 10, "max": 98},
+    "gpu_temp": {"pause": 80, "resume": 72, "avg_s": 3, "max": 88},
+    "vram": {"pause": 90, "resume": 80, "avg_s": 3, "max": 98},
+    "ram": {"pause": 85, "resume": 78, "avg_s": 3, "max": 98},
+    "commit": {"pause": 90, "resume": 84, "avg_s": 3, "max": 98}
+  }
+}
