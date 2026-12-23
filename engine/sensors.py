@@ -72,6 +72,9 @@ class Sample:
     vram: float | None = None
     ram: float | None = None
     commit: float | None = None
+    # What the programs that agents started hold, in the same units as `ram` and `commit`.
+    work_ram: float | None = None
+    work_commit: float | None = None
     ram_used_gb: float | None = None
     ram_total_gb: float | None = None
     vram_used_gb: float | None = None
@@ -398,6 +401,7 @@ class Sensors:
         self._open_nvml()
 
         self._cpu_base = self._system_times()
+        self._commit_limit = None
         self._proc_times = {}
         self._proc_total = None
         self._read_procs(self._cpu_base, None)
@@ -412,6 +416,7 @@ class Sensors:
         total_ram = self._read_memory(sample)
         self._read_gpu(sample)
         sample.procs, sample.top = self._read_procs(times, total_ram)
+        sample.work_ram, sample.work_commit = self._work
         # Windows itself offers no CPU temperature; these two programs do.
         if self._kernel32 is not None:
             sample.cpu_temp = read_core_temp(self._kernel32)
@@ -472,6 +477,7 @@ class Sensors:
         sample.ram = 100.0 * used / status.total_phys
         sample.ram_used_gb = used / GB
         sample.ram_total_gb = status.total_phys / GB
+        self._commit_limit = status.total_page
         if status.total_page:
             sample.commit = 100.0 * (1 - status.avail_page / status.total_page)
         return status.total_phys
@@ -519,7 +525,8 @@ class Sensors:
     # -- processes
 
     def _process_snapshot(self):
-        """Yields (pid, create_time, cpu_time, private_bytes, name, parent) for every process."""
+        """Yields (pid, create_time, cpu_time, private_bytes, name, parent, committed_bytes)
+        for every process."""
         needed = wintypes.ULONG()
         for _ in range(5):
             status = self._query(SYSTEM_PROCESS_INFORMATION, self._buffer,
@@ -538,6 +545,7 @@ class Sensors:
         while True:
             step = _NEXT.unpack_from(view, offset)[0]
             private = _PRIVATE_WS.unpack_from(view, offset + 8)[0]
+            committed = _PRIVATE_WS.unpack_from(view, offset + 200)[0]
             created, user, kernel = _TIMES.unpack_from(view, offset + 32)
             length, pointer = _NAME.unpack_from(view, offset + 56)
             pid = _PID.unpack_from(view, offset + 80)[0]
@@ -549,13 +557,14 @@ class Sensors:
                 name = bytes(view[start:start + length]).decode("utf-16-le", "replace")
             else:
                 name = "?"
-            yield pid, created, user + kernel, private, name, parent
+            yield pid, created, user + kernel, private, name, parent, committed
             if not step:
                 return
             offset += step
 
     def _read_procs(self, times, total_ram):
         """(the heaviest groups, Sample.top)."""
+        self._work = None, None
         if self._query is None:
             return [], _no_top()
         total = None
@@ -570,11 +579,16 @@ class Sensors:
         except (OSError, struct.error):
             return [], _no_top()
         self.family.update([(pid, parent, created, name)
-                            for pid, created, _, _, name, parent in processes])
+                            for pid, created, _, _, name, parent, _ in processes])
+        work = self.family.agent_work()
+        if total_ram and self._commit_limit:
+            held = [(row[3], row[6]) for row in processes if row[0] in work]
+            self._work = (100.0 * sum(private for private, _ in held) / total_ram,
+                          100.0 * sum(committed for _, committed in held) / self._commit_limit)
         gpu = self._engines.read() if self._engines is not None else {}
         groups = {}
         seen = {}
-        for pid, created, cpu_time, private, name, _ in processes:
+        for pid, created, cpu_time, private, name, _, _ in processes:
             key = (pid, created)
             seen[key] = cpu_time
             if name in IGNORED_PROCS:

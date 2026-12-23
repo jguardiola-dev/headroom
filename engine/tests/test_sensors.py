@@ -61,6 +61,25 @@ class RealSensorsTest(unittest.TestCase):
             self.assertEqual(set(sample.top), {"cpu", "gpu", "ram"})
             self.assertGreaterEqual(sample.top["ram"].ram_mb, max(p.ram_mb for p in sample.procs))
 
+    def test_what_agents_started_holds_a_part_of_the_memory(self):
+        family = self.sensors.family
+        work, family.agent_work = family.agent_work, lambda: {os.getpid()}
+        self.addCleanup(setattr, family, "agent_work", work)
+        sample = self.sensors.read()
+        self.assertLess(0, sample.work_ram)
+        self.assertLess(sample.work_ram, sample.ram)
+        self.assertLess(0, sample.work_commit)
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.VirtualAlloc.restype = ctypes.c_void_p
+        kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        block = kernel32.VirtualAlloc(None, ctypes.c_size_t(200 * sensors.MB), 0x3000, 4)
+        self.assertTrue(block)
+        self.addCleanup(kernel32.VirtualFree, block, 0, 0x8000)
+        after = self.sensors.read()
+        grown = (after.work_commit - sample.work_commit) * self.sensors._commit_limit / 100
+        self.assertAlmostEqual(grown / sensors.MB, 200, delta=30)
+        self.assertLess((after.work_ram - sample.work_ram) * after.ram_total_gb * 10.24, 100)
+
     def test_family_sees_every_process(self):
         self.sensors.read()
         own = os.path.basename(sys.executable).lower()
@@ -84,7 +103,7 @@ class RealSensorsTest(unittest.TestCase):
         before = cpu_time()
         records = {r[0]: r for r in self.sensors._process_snapshot()}
         after = cpu_time()
-        _, created, used, private, name, parent = records[os.getpid()]
+        _, created, used, private, name, parent, _ = records[os.getpid()]
         self.assertEqual(parent, os.getppid())
         self.assertEqual(name.lower(), os.path.basename(sys.executable).lower())
         self.assertEqual(created, ticks(times[0]))
@@ -135,12 +154,12 @@ class GroupsTest(unittest.TestCase):
         real = sensors.Sensors(family=family)
         self.addCleanup(real.close)
         self.assertIs(real.family, family)
-        rows = [(0, 0, 0, 0, "Idle", 0),
-                (10, 1, 0, 50 * sensors.MB, "Chrome.exe", 1),
-                (11, 2, 0, 80 * sensors.MB, "Chrome.exe", 1),
-                (12, 3, 0, 10 * sensors.MB, "Chrome.exe", 11),
-                (13, 4, 0, 900 * sensors.MB, "big.exe", 1)]
-        rows += [(20 + i, 5, 0, sensors.MB, "game.exe", 1) for i in range(2)]
+        rows = [(0, 0, 0, 0, "Idle", 0, 0),
+                (10, 1, 0, 50 * sensors.MB, "Chrome.exe", 1, 0),
+                (11, 2, 0, 80 * sensors.MB, "Chrome.exe", 1, 0),
+                (12, 3, 0, 10 * sensors.MB, "Chrome.exe", 11, 0),
+                (13, 4, 0, 900 * sensors.MB, "big.exe", 1, 0)]
+        rows += [(20 + i, 5, 0, sensors.MB, "game.exe", 1, 0) for i in range(2)]
         engines = mock.Mock()
         engines.read.return_value = {20: 70.0, 21: 60.0, 10: 5.0}
         real._engines = engines

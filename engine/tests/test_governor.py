@@ -18,6 +18,8 @@ METRICS = ("cpu", "cpu_temp", "gpu", "gpu_temp", "vram", "ram", "commit")
 def sample(t, **values):
     base = {name: 10.0 for name in METRICS}
     base.update(values)
+    base.setdefault("work_ram", base["ram"])
+    base.setdefault("work_commit", base["commit"])
     return SimpleNamespace(t=t, **base)
 
 
@@ -482,16 +484,107 @@ class LongRunTest(unittest.TestCase):
     def test_no_more_go_while_those_that_went_fill_the_memory(self):
         jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(3)]
         self.assertEqual(list(self.run_for(0, 15, jobs, ram=86)), jobs[:1])
-        self.assertEqual(self.run_for(15, 60, jobs, ram=88), {jobs[0]: 15})
+        self.assertEqual(self.run_for(15, 60, jobs, ram=91), {jobs[0]: 15})
         self.gov.release(jobs[0], 75.0)
-        self.assertEqual(self.run_for(75, 5, jobs[1:], ram=88), {jobs[1]: 75})
+        self.assertEqual(self.run_for(75, 5, jobs[1:], ram=91), {jobs[1]: 75})
         # Still running, but it takes nothing more: the next has its turn.
-        self.assertEqual(self.run_for(80, 25, jobs[1:], ram=88), {jobs[1]: 80, jobs[2]: 95})
+        self.assertEqual(self.run_for(80, 25, jobs[1:], ram=91), {jobs[1]: 80, jobs[2]: 90})
+
+    def test_another_goes_if_as_much_again_would_fit(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(3)]
+        self.assertIn(jobs[0], self.run_for(0, 15, jobs, ram=86))
+        went = {}
+        for now in range(15, 60):  # It grows for 20 seconds, and then no more.
+            for job in jobs[1:]:
+                if job not in went:
+                    went.update(self.run_for(now, 1, [job], ram=86 + min(2, (now - 15) / 10)))
+        self.assertGreater(went[jobs[1]], 35)
+        self.assertLess(went[jobs[1]], 60)
+
+    def test_memory_that_others_take_does_not_count(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        first = self.run_for(0, 15, jobs, ram=86, work_ram=6)[jobs[0]]
+        self.assertEqual(self.run_for(15, 20, jobs[1:], ram=91, work_ram=6), {jobs[1]: first + 15})
+
+    def test_memory_set_aside_counts_though_it_is_not_in_use_yet(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 15, jobs[:1], ram=86, work_ram=6, commit=88, work_commit=20))
+        self.assertEqual(self.run_for(15, 60, jobs[1:], ram=86, work_ram=6, commit=91, work_commit=23), {})
+
+    def test_a_rise_beyond_what_others_cause_counts_whoever_it_is_of(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 15, jobs[:1], ram=85, work_ram=6))
+        self.assertEqual(self.run_for(15, 60, jobs[1:], ram=92, work_ram=6), {})
+
+    def test_a_missed_reading_does_not_hide_the_growth(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 15, jobs[:1], ram=86))
+        for now in range(15, 45):
+            ram = 86 + (now - 15) / 10
+            work = None if now == 32 else ram
+            self.assertEqual(self.run_for(now, 1, jobs[1:], ram=ram, work_ram=work), {})
+
+    def test_a_missed_reading_as_it_starts_does_not_stop_the_rest(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 12, jobs[:1], ram=86, work_ram=None))
+        self.assertLess(self.run_for(12, 40, jobs[1:], ram=86)[jobs[1]], 30)
+
+    def test_video_memory_far_from_its_limit_does_not_count(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.run_for(0, 15, jobs[:1], ram=86, vram=30)
+        self.assertIn(jobs[1], self.run_for(15, 20, jobs[1:], ram=86, vram=45))
+
+    def test_far_from_the_limit_it_does_not_matter_who_takes_it(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 15, jobs[:1], cpu_temp=86, ram=30, work_ram=6))
+        self.assertIn(jobs[1], self.run_for(15, 30, jobs[1:], cpu_temp=86, ram=38, work_ram=6))
+
+    def test_with_a_high_limit_they_do_not_go_while_it_grows_either(self):
+        cfg = json.loads(json.dumps(DEFAULTS))
+        cfg["limits"]["ram"].update(pause=98, resume=80)
+        self.gov = Governor(cfg)
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 15, jobs[:1], cpu_temp=86, ram=86))
+        for now in range(15, 55):
+            self.assertEqual(self.run_for(now, 1, jobs[1:], cpu_temp=86, ram=86 + (now - 10) / 10), {})
+
+    def test_some_take_a_while_to_begin_to_grow(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(3)]
+        went = {}
+        for now in range(90):  # Each takes 4 points in a minute, from 20 seconds after it started.
+            ram = 86 + sum(4 * min(1, max(0, now - at - 20) / 60) for at in went.values())
+            for job in went:
+                self.gov.renew(job, float(now))
+            went.update(self.run_for(now, 1, [job for job in jobs if job not in went], ram=ram))
+        self.assertEqual(list(went), jobs[:2])
+
+    def test_those_that_have_run_for_long_and_take_nothing_do_not_slow_the_rest(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(4)]
+        went = {}
+        for now in range(120):
+            for job in went:
+                self.gov.renew(job, float(now))
+            went.update(self.run_for(now, 1, [job for job in jobs if job not in went], ram=86))
+        self.assertEqual(len(went), 4)
+        late = self.gov.request("normal", "c", "x", 119.0)
+        for job in went:
+            self.gov.renew(job, 119.0)
+        self.assertIn(late, self.run_for(120, 2, [late], ram=86))
+
+    def test_without_telling_whose_the_memory_is_they_go_far_apart(self):
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        first = self.run_for(0, 15, jobs, ram=86, work_ram=None)[jobs[0]]
+        went = {}
+        for now in range(15, 150):
+            self.gov.renew(jobs[0], float(now))
+            if not went:
+                went = self.run_for(now, 1, jobs[1:], ram=86, work_ram=None)
+        self.assertEqual(went, {jobs[1]: first + 120})
 
     def test_only_memory_of_this_hold_counts_as_a_rise(self):
         jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(3)]
         self.assertEqual(list(self.run_for(0, 12, jobs, ram=88, cpu_temp=50)), jobs[:1])
-        self.assertEqual(self.run_for(12, 20, jobs[1:], ram=88, cpu_temp=60), {jobs[1]: 31})
+        self.assertEqual(self.run_for(12, 20, jobs[1:], ram=88, cpu_temp=60), {jobs[1]: 26})
         self.gov.cancel(jobs[2], 31.0)
         self.run_for(32, 30, ram=60)
         self.assertEqual(self.gov.snapshot(61.0)["status"], "ok")
@@ -500,7 +593,7 @@ class LongRunTest(unittest.TestCase):
         self.assertIn(late, self.run_for(62, 25, [late], ram=86))
 
     def test_a_rise_that_may_be_of_others_does_not_stop_them_for_good(self):
-        for ram, is_let in ((89, True), (93, False)):
+        for ram, is_let in ((89.5, True), (93, False)):
             self.gov = Governor(DEFAULTS)
             jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
             first = self.run_for(0, 12, jobs, ram=86)[jobs[0]]

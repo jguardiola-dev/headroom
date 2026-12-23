@@ -36,7 +36,7 @@ in sight.
   still goes every 10 seconds (`trickle_s` in the settings), so that agents are slowed
   down and not stopped. The closer memory gets to 98 %, or heat to its safe maximum, the
   slower they go, down to one a minute, and there none does. They also go slower while
-  those that went make it rise.
+  the programs agents started take more and more memory.
 - Reading commands (`ls`, `git status`, `grep`...), web requests (`curl`...), changes to
   single files (`cp`, `rm`, `sed`...) and the usual ones that stop a process (`kill`,
   `taskkill`, `docker stop`...) are never held.

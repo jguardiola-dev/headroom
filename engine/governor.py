@@ -24,15 +24,25 @@ GAME_IGNORED = ("gpu", "vram")
 YIELDED = ("cpu",)
 # However full, these slow the PC down and no more. Full memory or heat can bring it to a stop.
 HARMLESS = ("cpu", "gpu")
-# What a job takes and keeps. Heat goes up and down by itself.
-FILLABLE = ("ram", "commit", "vram")
+# What tells how much memory jobs take, and what that fills. All of it in use would not do:
+# the user's own programs make it swing. Of video memory there is nothing better.
+FILLS = {"work_ram": "ram", "work_commit": "commit", "vram": "vram"}
+# Some of what they take cannot be told, such as what Docker does for them. Those programs do
+# not make it rise by more than this.
+SWING = 6
 # How many times slower small jobs start as those get close to their safe maximum.
 SLOWEST = 6
-# The next one goes once the last has had this long to show what it takes, if memory
-# has not risen by more than this since the first of those still running.
-WATCH_S = 20
+# The next one goes once the last has had this long to show what it takes, if they take no
+# more than this since the first of those still running, or if they have stopped growing
+# (GROWTH_S) and as much again would leave this free below the maximum. Each one more that
+# began less than LATE_S ago adds to the wait, as some take a while to begin to grow.
+WATCH_S = 15
+GROWTH_S = 30
+MORE_S = 10
+LATE_S = 45
 RISE = 1.0
-# It may be another program that makes them rise: after this long one goes all the same,
+SPARE = 6
+# It may be another job that makes it rise: after this long one goes all the same,
 # while there is room for what it may take.
 PATIENCE_S = 120
 ROOMY = 0.35
@@ -124,6 +134,7 @@ class Governor:
         self._values = {name: None for name in self.limits}
         self._avgs = {name: None for name in self.limits}
         self._seen = {name: None for name in self.limits}
+        self._taken = {name: deque() for name in {*FILLS, *FILLS.values()}}  # over the last GROWTH_S
         self._last_t = None
         self._holds = {"heavy": _Hold(), "normal": _Hold()}  # by the kind of job they stop
         self._manual = False
@@ -204,10 +215,17 @@ class Governor:
                 window.popleft()
             self._avgs[name] = sum(v for _, v in window) / len(window)
 
+        for name, window in self._taken.items():
+            value = getattr(sample, name, None)
+            if value is not None:
+                window.append((t, value))
+            while window and window[0][0] < t - GROWTH_S:
+                window.popleft()
         memory = self._memory()
         for item in self._tickets.values():
             if item.before is not None:  # What the one before it held may still be going down.
-                item.before = {name: min(level, memory.get(name, level)) for name, level in item.before.items()}
+                item.before = {**memory, **{name: min(level, memory.get(name, level))
+                                            for name, level in item.before.items()}}
         for kind, hold in self._holds.items():
             was_on = hold.is_on
             has_ended = hold.update(self._over_pause(kind), self._above_resume(kind), t, self.cfg["resume_hold_s"])
@@ -320,10 +338,14 @@ class Governor:
             most = self.limits[name]["max"]
             if avg >= most:
                 return 1.0
-            # With a limit moved up to the maximum, the way there is as long as ever.
-            low = min(self._marks(name)[0], most - (5 if name.endswith("_temp") else 13))
+            low = self._low(name)
             shares.append((avg - low) / (most - low))
         return max(shares)
+
+    def _low(self, name):
+        """Where a reading starts to matter: its limit, or below it when that is moved up to the
+        maximum, so that the way there is as long as ever."""
+        return min(self._marks(name)[0], self.limits[name]["max"] - (5 if name.endswith("_temp") else 13))
 
     def _risks(self):
         """The readings that can bring the PC to a stop."""
@@ -331,7 +353,35 @@ class Governor:
                 if avg is not None and name not in HARMLESS and self._stops(name, "normal")}
 
     def _memory(self):
-        return {name: level for name, level in self._risks().items() if name in FILLABLE}
+        return {name: window[-1][1] for name, window in self._taken.items() if window and self._stops(name, "normal")}
+
+    def _fits_another(self, before, t):
+        """Whether as much as the jobs since `before` have taken would fit once more."""
+        now, risks = self._memory(), self._risks()
+        if not {"work_ram", "work_commit"} <= now.keys() & before.keys():
+            return False  # No telling.
+        for name, level in before.items():
+            if not self._stops(name, "normal"):
+                continue
+            if name not in now:
+                return False
+            taken, full = now[name] - level, FILLS.get(name, name)
+            # With room to spare it does not matter who takes it.
+            if full not in risks or risks[full] + 2 * taken < self._low(full):
+                continue
+            if name not in FILLS:
+                if taken > SWING:
+                    return False
+                continue
+            if taken <= RISE:
+                continue
+            seen = self._taken[name]
+            # Still growing: against the lowest, as one that ended would hide it.
+            if t - seen[0][0] < WATCH_S - 1 or now[name] - min(value for _, value in seen) > RISE:
+                return False
+            if risks[full] + taken > self.limits[full]["max"] - SPARE:
+                return False
+        return True
 
     def _trickles(self, t):
         """During a hold, whether it is time for one more normal job. Held for good they would
@@ -342,10 +392,12 @@ class Governor:
         danger = self._danger()
         started = [i for i in self._tickets.values() if i.before is not None and i.granted is not None]
         if started:
-            before, now = min(started, key=lambda i: i.granted).before, self._memory()
+            before = min(started, key=lambda i: i.granted).before
             passed = t - max(i.granted for i in started)
-            has_risen = any(now[name] - level > RISE for name, level in before.items() if name in now)
-            if passed < WATCH_S or has_risen and (passed < PATIENCE_S or danger > ROOMY):
+            recent = sum(t - i.granted < LATE_S for i in started)
+            if passed < min(WATCH_S + MORE_S * max(0, recent - 1), GROWTH_S):
+                return False
+            if not self._fits_another(before, t) and (passed < PATIENCE_S or danger > ROOMY):
                 return False
         # What they add shows up in the readings, so the fuller it gets the slower they go.
         return danger < 1 and t - since >= self.cfg["trickle_s"] * (1 + (SLOWEST - 1) * danger ** 3)
