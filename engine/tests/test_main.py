@@ -17,6 +17,7 @@ import limiter  # noqa: E402
 import main  # noqa: E402
 import panel  # noqa: E402
 import sensors  # noqa: E402
+import titles  # noqa: E402
 import watchdog  # noqa: E402
 
 Watchdog = watchdog.Watchdog
@@ -47,6 +48,18 @@ class CloseTest(unittest.TestCase):
         lift.assert_called()
         self.assertFalse((runtime / "endpoint.json").exists())
         self.assertTrue((runtime / "history.json").exists())
+
+
+class TitleTest(unittest.TestCase):
+    def test_a_session_is_named_even_if_it_did_not_say_where_its_transcript_is(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "s.jsonl"
+            path.write_text('{"type": "ai-title", "aiTitle": "The title"}\n', "utf-8")
+            found = mock.Mock(path=lambda session: str(path) if session == "s" else None)
+            for told in ({}, {"s": ("", "")}, {"s": ("", "C:/demo")}, {"s": ("C:/gone.jsonl", "C:/demo")}):
+                self.assertEqual(main.title_of("s", told, titles.Titles(), found), "The title", told)
+            self.assertEqual(main.title_of("s", {"s": (str(path), "")}, titles.Titles(), None), "The title")
+            self.assertEqual(main.title_of("x", {"x": ("", "C:/demo")}, titles.Titles(), found), "demo")
 
 
 class StuckTest(unittest.TestCase):

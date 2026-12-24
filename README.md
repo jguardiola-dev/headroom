@@ -2,12 +2,17 @@
 
 # Headroom
 
-An icon by the clock. It opens a strip on the right edge of the rightmost screen with
-CPU and GPU heat, CPU, GPU, memory and the heaviest programs. While any of them is over
-its limit, new work Claude Code wants to start is queued: a full processor holds only
-the heavy jobs, and with the others small ones still go, a few seconds apart. Once
-readings have been back to healthy for a few seconds, the queue is released a job at a
-time. Agents' work always gives way to what you are doing, and to games most of all.
+A Claude Code plugin for Windows, for when several agents work at once on the PC you are
+using. It is an icon by the clock that opens a strip on the right edge of the rightmost
+screen, with CPU and GPU heat, CPU, GPU, memory, the heaviest programs and what each
+Claude Code session is doing.
+
+While a reading is over its limit, new work the agents want to start is queued. A full
+processor holds only the heavy jobs. When it is heat, memory or the GPU, small ones wait
+too, but still go one at a time, a few seconds apart. Once readings have been back to
+healthy for a few seconds, the queue is released a job at a time. Agents' work always
+gives way to what you are doing, and to games most of all. What is already running is
+never stopped, so one long job can still max out the PC on its own.
 
 <img src="docs/panel.png" width="252" alt="The panel with two heavy jobs waiting while the CPU is full">
 

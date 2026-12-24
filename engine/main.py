@@ -299,16 +299,10 @@ def run(args, runtime):
             if not panel.is_open.is_set():
                 activity.clear()  # Or it would open on what they were doing then.
 
-    def title_of(session):
-        known = sessions.get(session)
-        if known is None and activity:  # It has asked for nothing yet.
-            known = next(((one.path,) for one in activity.sessions() if one.id == session), None)
-        return titles.name(session, *(known or ()))
-
     panel = Panel(governor, lock, lambda: latest[0], time.monotonic, settings, limiter, alerts, dock=not args.float,
                   startup=startup, auto_limit=auto_limit, was_game=lambda name: name in presence.seen,
                   game_pid=lambda: presence.game_pid, history=history, agents=agents, make_tray=Tray,
-                  title_of=title_of, activity=activity)
+                  title_of=lambda session: title_of(session, sessions, titles, activity), activity=activity)
     panel.root.report_callback_exception = lambda *_: log_error(runtime)
     token = secrets.token_urlsafe(32)
     server = HeadroomServer(governor, lock, token, on_quit=close_for_good, on_show=panel.show_event.set, say=panel.words,
@@ -342,6 +336,13 @@ def run(args, runtime):
     server.stop()
     sensors.close()
     has_left.set()
+
+
+def title_of(session, told, titles, activity):
+    """Its name, from what it told of itself and from its transcript, wherever that was found."""
+    path, folder = told.get(session) or ("", "")
+    # Some ask for nothing, or do not say where theirs is.
+    return titles.name(session, activity and activity.path(session) or path, folder)
 
 
 def forget(endpoint):

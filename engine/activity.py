@@ -307,6 +307,11 @@ class Activity:
     def clear(self):
         self._sessions = []
 
+    def path(self, session):
+        """Its transcript, or None if nothing was written in the last ASK_S."""
+        found = self._found.get(session)  # Not only what is shown: that is cleared, and forgets sooner.
+        return _plain(found[0]) if found else None
+
     def told(self, session, command):
         try:
             return self._told.get(session, {}).get(_key(command))

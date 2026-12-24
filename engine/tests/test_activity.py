@@ -159,6 +159,17 @@ class ActivityTest(unittest.TestCase):
         self.assertEqual(self.again(user("<command-name>/x</command-name>"), user("<local-command-stdout></local-command-stdout>")),
                          ("done", None, None))
 
+    def test_the_path_of_a_session(self):
+        self.write(user("go"))
+        self.assertIsNone(self.activity.path("s1"))  # Nothing read yet.
+        self.all()
+        self.assertEqual(self.activity.path("s1"), self.main)
+        self.now += activity.RECENT_S + 60  # No longer shown, but it can still be named.
+        self.assertEqual(self.all(), [])
+        self.activity.clear()
+        self.assertEqual(self.activity.path("s1"), self.main)
+        self.assertIsNone(self.activity.path("other"))
+
     def test_a_command_of_the_app_does_not_end_what_runs(self):
         self.assertEqual(self.again(user("go"), assistant(use("1", description="Build")),
                                     user("<command-name>/x</command-name>"), user("<local-command-stdout>ok</local-command-stdout>")),

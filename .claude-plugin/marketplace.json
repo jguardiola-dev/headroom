@@ -1,5 +1,6 @@
 {
   "name": "headroom",
+  "description": "Windows tray icon and Claude Code plugin: shows heat, CPU, GPU, memory and what your agents are doing, and holds back their new jobs while the PC is over its limits",
   "owner": { "name": "jguardiola-dev" },
   "plugins": [{ "name": "headroom", "source": "./" }]
 }
