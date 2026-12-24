@@ -47,10 +47,12 @@ anything that is already running.
 Click the top of the panel, or an alert, to see it all: why work waits, each command
 that waits or did not run and, when memory is short, what uses the most.
 
-The job rows say which session each job belongs to. Click a waiting job to put it
-first, or the star of its session to let its jobs go before those that came up to three
-minutes earlier. Sessions of the last hour keep their star there even with nothing
-queued.
+Under **Agents**, each Claude Code session says what it is doing: the job it runs or
+waits to run, in the agent's own words, the file it edits, its subagents, or that it
+waits for your answer. Rest the pointer on a row to read all of it. Click a waiting job
+to put it first, or the star of its session to let its jobs go before those that came up
+to three minutes earlier. Sessions of the last hour keep their star there even with
+nothing queued.
 
 A command held for 10 minutes is refused, 15 if you were playing or had paused, and
 Claude is told why. Other agents wait 8. The time the PC sleeps does not count. The
@@ -188,7 +190,9 @@ kept as `config.json.bad`.
   server on, at its usual port 8085. Windows does not offer it by itself.
 
 A reading that is missing says "no sensor" and is left out of the limits. The rest
-works the same.
+works the same. If the readings stop altogether, as when the NVIDIA driver is replaced,
+Headroom starts again by itself in a minute or two, with what was queued and paused. If
+that does not bring them back, it tries every ten minutes and the icon says so.
 
 ## Removing it
 
@@ -199,14 +203,15 @@ the plugin. The settings stay in `~/.headroom`.
 ## Privacy
 
 Everything stays on the PC. The panel and the plugin talk over a local connection
-that asks for a key, made anew each time. The start of each
-command is shown in the panel while it waits, and while it runs if it is a heavy job.
-Commands are never written to disk.
+that asks for a key, made anew each time. While the panel is open it shows the start of
+each command that is held or has been let through, or what the agent said it was for, and
+of the rest what each agent is doing: the names of files, what it searches for and the
+descriptions of its commands, never the commands. None of it is written to disk.
 
-To name a session, its title is read from Claude Code's own record of it. To know
-what an agent started, the command line of browsers and Node is looked at, and, for
-programs run from Git Bash, whether an agent's mark is in their environment. Only the
-answer is kept, in memory.
+To name a session and say what it is doing, the end of Claude Code's own record of it
+is read, only while the panel is open. To know what an agent started, the command line
+of browsers and Node is looked at, and, for programs run from Git Bash, whether an
+agent's mark is in their environment. Only the answer is kept, in memory.
 
 In `~/.headroom` it writes your settings, what must be undone if it is forced to
 close, and the peaks of the last day, with the name of the program or game of each.

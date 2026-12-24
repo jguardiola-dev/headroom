@@ -5,7 +5,9 @@ import re
 import threading
 import time
 
-TAIL_BYTES = 256 * 1024
+from activity import long_path
+
+TAIL_BYTES = 1024 * 1024
 REFRESH_S = 60.0
 # Line type -> the field that holds the title.
 TITLE_FIELDS = {"custom-title": "customTitle", "ai-title": "aiTitle"}
@@ -13,7 +15,7 @@ TITLE_FIELDS = {"custom-title": "customTitle", "ai-title": "aiTitle"}
 
 def read_title(path):
     """The last title in the file's final TAIL_BYTES, or None."""
-    with open(path, "rb") as handle:
+    with open(long_path(path), "rb") as handle:
         start = max(0, handle.seek(0, os.SEEK_END) - TAIL_BYTES)
         handle.seek(start)
         lines = handle.read(TAIL_BYTES).split(b"\n")
@@ -68,7 +70,7 @@ class Titles:
             self._tried[session] = now
         # Read outside the lock: a slow disk must not hold up other sessions.
         try:
-            title = read_title(path) if os.path.isfile(path) else None
+            title = read_title(path) if os.path.isfile(long_path(path)) else None
         except (OSError, ValueError):
             return
         if title:  # The file may have grown past the last title; keep the one known.

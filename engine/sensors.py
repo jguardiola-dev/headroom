@@ -397,8 +397,7 @@ class Sensors:
             pass
 
         self._nvml = None
-        self._nvml_retry_at = 0.0
-        self._open_nvml()
+        self._nvml_retry_at = 0.0  # Opened by the first reading: it can hang, and there has to be a panel by then.
 
         self._cpu_base = self._system_times()
         self._commit_limit = None

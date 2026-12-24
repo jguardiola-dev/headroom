@@ -26,7 +26,10 @@ ES = {
     "limited to {some} of {all} threads": "limitado a {some} de {all} hilos de CPU", "slowed for now: {some} of {all} threads": "frenado: {some} de {all} hilos",
     "Windows does not allow limiting it": "Windows no deja limitarlo",
     # Jobs
-    "Agents' jobs": "Trabajos", "{running} running · {waiting} queued": "{running} en marcha · {waiting} en cola",
+    "Agents": "Agentes", "An agent": "Un agente", "Working": "Trabajando", "Running a command": "Ejecuta una orden", "Editing {what}": "Edita {what}", "Reading {what}": "Lee {what}",
+    "Searching: {what}": "Busca: {what}", "Looking at {what}": "Mira {what}", "Starting an agent: {what}": "Lanza un agente: {what}",
+    "Planning": "Se organiza", "Waiting for your answer": "Espera tu respuesta", "Thinking": "Pensando", "Using {what}": "Usa {what}",
+    "{running} running · {waiting} queued": "{running} en marcha · {waiting} en cola",
     "heavy jobs at once: {count}": "pesados a la vez: {count}", "heavy jobs at once: {count} (now {now})": "pesados a la vez: {count} (ahora {now})",
     "Nothing running or queued": "Nada en marcha ni en cola", "and {count} more": "y {count} más", "Nothing is queued.": "No hay nada en cola.",
     "Resume new work": "Reanudar", "Pause new work": "Pausar el trabajo nuevo", "Let the next one through": "Dejar pasar el siguiente",

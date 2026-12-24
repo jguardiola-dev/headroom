@@ -102,13 +102,14 @@ def put(window, hwnd, left, top, right, bottom, is_behind=False):
 
 class Panel(Views):
     def __init__(self, governor, lock, latest, clock, settings, limiter, alerts, dock=True, startup=None,
-                 auto_limit=None, history=None, agents=None, title_of=lambda session: "", was_game=lambda name: False, game_pid=lambda: None, templates=None, make_tray=None):
+                 auto_limit=None, history=None, agents=None, title_of=lambda session: "", was_game=lambda name: False, game_pid=lambda: None, templates=None, make_tray=None, activity=None):
         """latest() -> last Sample or None; clock() -> the governor's time; title_of(session) -> its name;
-        make_tray(menu) -> the icon by the clock; was_game(exe name) -> whether it was taken for a game by itself."""
+        make_tray(menu) -> the icon by the clock; activity -> what each agent is doing; was_game(exe name) -> whether it was taken for a game by itself."""
         self.governor, self.lock, self.latest, self.clock = governor, lock, latest, clock
         self.settings, self.limiter, self.alerts = settings, limiter, alerts
         self.dock, self.startup, self.auto_limit = dock, startup, auto_limit
         self.history, self.agents, self.title_of, self.was_game = history, agents, title_of, was_game
+        self.activity = activity
         self.words, self.templates = Words(settings.config), templates or REASONS
         self.page, self.tab = None, TABS[0]  # None shows the readings
         self.scroll = 0  # of the page that tells it all
@@ -129,6 +130,9 @@ class Panel(Views):
         self.front = None  # the window in front since it opened
         self.changed_at = -SAME_CLICK_S  # when it was last opened or put away
         self.quit_event, self.show_event = threading.Event(), threading.Event()
+        self.is_open = threading.Event()  # is_minimized the other way round, to wait for it
+        if not self.is_minimized:
+            self.is_open.set()
         self.placed = None
         self.is_registered = False
         self.is_behind = False
@@ -208,6 +212,7 @@ class Panel(Views):
 
     def minimize(self, on):
         self.is_minimized, self.changed_at = on, time.monotonic()
+        (self.is_open.clear if on else self.is_open.set)()
         self.page = None  # It opens on the readings.
         self.front = None
         self.is_pressed()  # Or a press from before it opened would count.

@@ -87,8 +87,12 @@ function send(at, path, body) {
 }
 
 /** Undefined when the panel is closed or not answering. It is never started from here. */
-export async function ask(path, body) {
-  for (let tries = 0; tries < 3; tries += 1) {
+export async function ask(path, body, times = 3, pauseMs = 0) {
+  const since = Date.now()
+  for (let tries = 0; tries < times; tries += 1) {
+    // One that takes the call and does not answer uses up each try whole.
+    if (tries > 2 && Date.now() - since > CALL_MS) break
+    if (tries > 0) await new Promise(resolve => setTimeout(resolve, pauseMs))
     // Closing the panel removes the file, so no file means "off on purpose".
     const at = await endpoint()
     if (at === undefined) return undefined
@@ -132,7 +136,8 @@ export async function admit(wish, giveUpMs = GIVE_UP_MS) {
       }
     }
 
-    reply = await ask('/wait', { ticket, wait_s: Math.min(WAIT_S, left / 1000) })
+    // It may be starting again by itself, which takes some seconds: what waits goes on waiting.
+    reply = await ask('/wait', { ticket, wait_s: Math.min(WAIT_S, left / 1000) }, 20, 1000)
 
     // The place expired, as after the PC slept, or the engine is a new one.
     if (reply?.status === 'unknown') {

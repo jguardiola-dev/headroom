@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
@@ -362,6 +363,65 @@ class PanelTest(unittest.TestCase):
         self.panel.draw()
         self.assertTrue(any(text.startswith("npm run build") for text in self.texts()))
         self.assertTrue(any(tip[4].startswith(order) for tip in self.panel.sheet.tips))
+
+    def test_what_each_agent_is_doing(self):
+        now = time.time()
+        order = "cd x && npm test"
+        ticket = self.governor.request("normal", order, "a", time.monotonic())
+        self.governor.observe(Sample(t=time.monotonic(), cpu=5, ram=5))
+        self.governor.request("heavy", "npm run build", "a", time.monotonic())
+        done = SimpleNamespace(id="e", state="done", action=None, helpers=())
+        at = lambda verb, what="", ago=30: SimpleNamespace(verb=verb, what=what, since=now - ago)
+        self.panel.activity = SimpleNamespace(
+            told=lambda session, command: "Run the tests" if command == order else None,
+            sessions=lambda: [
+                SimpleNamespace(id="a", state="working", action=at("run", "Run the tests"), helpers=()),
+                SimpleNamespace(id="b", state="working", action=at("edit", "views.py"), helpers=(
+                    SimpleNamespace(kind="reviewer", task="Review it", action=at("read", "a.py", 200)),
+                    SimpleNamespace(kind="", task="", action=None))),
+                SimpleNamespace(id="c", state="asking", action=at("ask"), helpers=()), done])
+        self.panel.title_of = lambda session: f"Session {session}"
+        self.panel.draw()
+        texts = self.texts()
+        self.assertEqual(texts.count("Run the tests"), 1)  # Not once more as what it is doing.
+        for text in ("Session a", "npm run build", "Session b", "Editing views.py", "Review it", "An agent", "Waiting for your answer", "30s", "3m"):
+            self.assertIn(text, texts)
+        self.assertNotIn("Session e", texts)
+        self.assertLess(texts.index("Session a"), texts.index("Session b"))
+        tips = [tip[4] for tip in self.panel.sheet.tips]
+        self.assertTrue(any(order in tip for tip in tips))
+        self.assertTrue(any(tip == "Review it\n\nreviewer\n\nReading a.py" for tip in tips))
+        self.click("☆")
+        self.assertEqual(self.governor.preferred, {"a"})
+        self.governor.release(ticket, time.monotonic())
+
+    def test_a_command_with_no_description_is_told_once_and_not_shown_if_not_held(self):
+        action = SimpleNamespace(verb="run", what="", since=time.time())
+        self.governor.request("normal", "cd x && npm test", "a", time.monotonic())
+        self.panel.activity = SimpleNamespace(told=lambda *_: None, sessions=lambda: [
+            SimpleNamespace(id=name, state="working", action=action, helpers=()) for name in "ab"])
+        self.panel.draw()
+        self.assertEqual([self.texts().count(text) for text in ("npm test", "Running a command")], [1, 1])
+
+    def test_sessions_that_do_nothing_are_not_counted_as_more(self):
+        for i in range(80):
+            self.governor.cancel(self.governor.request("heavy", "x", str(i), time.monotonic()), 0)
+        self.panel.draw()
+        self.assertFalse([text for text in self.texts() if text.startswith("and ")])
+
+    def test_agents_that_do_not_fit_are_counted(self):
+        action = SimpleNamespace(verb="think", what="", since=time.time())
+        for count in range(1, 60):
+            self.panel.activity = SimpleNamespace(told=lambda *_: None, sessions=lambda: [
+                SimpleNamespace(id=str(i), state="working", action=action, helpers=()) for i in range(count)])
+            self.panel.draw()
+            texts = self.texts()
+            more = next((int(text.split()[1]) for text in texts if text.startswith("and ")), 0)
+            self.assertEqual(texts.count("Thinking") + more, count)
+            canvas = self.panel.sheet.canvas
+            last = max(canvas.bbox(i)[3] for i in canvas.find_all() if canvas.type(i) == "text"
+                       and canvas.itemcget(i, "text").startswith(("Thinking", "and ")))
+            self.assertLessEqual(last, self.panel.sheet.px(self.panel.sheet.height() - 86))
 
     def test_a_session_with_nothing_queued_can_go_first(self):
         self.governor.cancel(self.governor.request("heavy", "x", "s", time.monotonic(), agent="opencode"), 0)

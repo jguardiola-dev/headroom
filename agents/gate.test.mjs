@@ -118,6 +118,22 @@ test('a place that expired is asked for again', async () => {
   assert.deepEqual(paths(), ['/acquire', '/wait', '/acquire'])
 })
 
+test('what waits goes on waiting while the engine starts again', async () => {
+  answers = { '/acquire': [QUEUED, GRANTED], '/wait': [{ ticket: 't1', status: 'unknown' }] }
+  const { port } = server.address()
+  const held = gate(['codex'], CODEX)
+  while (sent.length === 0) await new Promise(resolve => setTimeout(resolve, 1))
+  await endpoint(1)
+  answers['/wait'] = [{ ...QUEUED }, { ticket: 't1', status: 'unknown' }]
+  const before = sent.length
+  await new Promise(resolve => setTimeout(resolve, 2500))
+  assert.ok(sent.length <= before + 1)
+  await endpoint(port)
+
+  assert.deepEqual(await held, { code: 0, out: undefined })
+  assert.equal(paths().at(-1), '/acquire')
+})
+
 test('held too long is refused in each agent\'s own words', async () => {
   answers = { '/acquire': [QUEUED], '/wait': [QUEUED] }
   const env = { HEADROOM_GIVE_UP_MS: '150' }

@@ -24,6 +24,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DEFAULT_RUNTIME = Path.home() / ".headroom"
 ERROR_ALREADY_EXISTS, ABOVE_NORMAL_PRIORITY = 183, 0x8000
+CLOSE_S = 20  # For the usual way out, before the hard one.
+ACTIVITY_S = 2
 last_error = None
 
 
@@ -70,6 +72,17 @@ def launch(runtime, passed):
             if time.monotonic() > deadline:
                 return 0
             time.sleep(0.1)
+    start(passed)
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        if is_answering(runtime):
+            return 0
+        time.sleep(0.15)
+    return 1
+
+
+def start(passed):
+    """Another Headroom in a process of its own, which outlives this one."""
     windowless = Path(sys.executable).with_name("pythonw.exe")
     command = [str(windowless if windowless.exists() else sys.executable), str(HERE / "main.py"), *passed]
     # Above normal: it must keep answering when everything else is starved.
@@ -82,20 +95,24 @@ def launch(runtime, passed):
         subprocess.Popen(command, creationflags=detached | subprocess.CREATE_BREAKAWAY_FROM_JOB, **options)
     except OSError:
         subprocess.Popen(command, creationflags=detached, **options)
-    deadline = time.monotonic() + 25
-    while time.monotonic() < deadline:
-        if is_answering(runtime):
-            return 0
-        time.sleep(0.15)
-    return 1
 
 
-def take_single_instance(runtime):
+def die():
+    """Ends this process at once. A usual exit runs the libraries' own closing
+    code, which waits forever for the thread that one of them has stuck."""
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateProcess(kernel32.GetCurrentProcess(), 1)
+
+
+def take_single_instance(runtime, again=False):
+    """The mutex that only one holds, or None. With `again`, the other is on its way out."""
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     name = hashlib.sha256(str(runtime.resolve()).lower().encode()).hexdigest()[:16]
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + (CLOSE_S + 10 if again else 8)
     while True:
         handle = kernel32.CreateMutexW(None, False, f"Local\\Headroom-{name}")
         if handle and ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
@@ -103,12 +120,13 @@ def take_single_instance(runtime):
         if handle:
             kernel32.CloseHandle(handle)
         # Without its address file the other one is starting, or on its way out.
-        if (runtime / "endpoint.json").exists() or time.monotonic() > deadline:
+        if (not again and (runtime / "endpoint.json").exists()) or time.monotonic() > deadline:
             return None
         time.sleep(0.2)
 
 
 def run(args, runtime):
+    from activity import Activity
     from alerts import Alerts
     from autolimit import AutoLimit
     from connect import Agents
@@ -121,10 +139,11 @@ def run(args, runtime):
     from presence import Presence
     from sensors import Sensors, SimulatedSensors
     from server import HeadroomServer
-    from settings import Settings
+    from settings import Settings, write_json
     from startup import Startup
     from titles import Titles
     from tray import Tray
+    from watchdog import AGAIN_AFTER_S, Watchdog
 
     make_dpi_aware()
     # Or a full PC would starve the very thing that watches it.
@@ -143,11 +162,84 @@ def run(args, runtime):
     presence, history = Presence(config), History(runtime / "history.json")
     alerts = Alerts(config, lambda name: limiter.can_limit(name) and limiter.share(name) is None)
     auto_limit = AutoLimit(config, limiter)
+    endpoint = runtime / "endpoint.json"
+    readings, panel, is_stuck, is_unwanted, ending = 0, None, False, False, threading.Lock()
+    leaving, has_left = threading.Event(), threading.Event()
+
+    def since(moment):
+        return time.time() - moment if isinstance(moment, (int, float)) else float("inf")
+
+    # What the user had set, from the one this takes over from.
+    handed = settings.state.get("handed")
+    handed = handed if isinstance(handed, dict) and 0 <= since(handed.get("at")) < AGAIN_AFTER_S else {}
+    if handed:
+        settings.remember("handed", None)
+    if handed.get("paused") is True:
+        governor.set_manual_hold(True)
+    for session in handed.get("preferred") or []:
+        governor.prefer(session, True)
+
+    def hand_over():
+        """The readings are stuck for good: another process takes over from this one."""
+        nonlocal is_stuck
+        is_stuck = True
+        leaving.set()  # From here on it ends, whatever the rest gets stuck in.
+        log_text(runtime, "The readings stopped: starting again.\n")
+        try:
+            with lock:
+                state = governor.snapshot(time.monotonic())
+            settings.remember("stuck_at", time.time())
+            settings.remember("handed", {
+                "at": time.time(), "paused": state["status"] == "manual", "preferred": state["preferred"],
+                "shares": {name: share for name, share in list(limiter.shares.items()) if name not in auto_limit.applied}})
+        except Exception:
+            log_error(runtime)
+        if panel:
+            panel.quit_event.set()
+
+    def end():
+        """Leaves for good with the readings stuck, once whoever calls it."""
+        if not ending.acquire(blocking=False):
+            time.sleep(CLOSE_S)  # The other caller is at it: leaving first would cut it short.
+            die()
+        has_left.set()
+        try:
+            if is_stuck and not is_unwanted:
+                # Its address stays, or the plugin would take it for closed on purpose and let the whole queue go.
+                for _ in range(3):
+                    try:
+                        start([*(a for a in sys.argv[1:] if a != "--again"), "--again"])
+                        break
+                    except OSError:
+                        log_error(runtime)
+                        time.sleep(1)
+            else:
+                forget(endpoint)
+        finally:
+            die()
+
+    def close_for_good():
+        nonlocal is_unwanted
+        is_unwanted = True  # Even while another is about to take over.
+        panel.quit_event.set()
+
+    def see_it_out():
+        """Whatever closing gets stuck in, it ends."""
+        leaving.wait()
+        if not has_left.wait(CLOSE_S):
+            end()
+
+    # Both before the sensors, which can hang while they open; later a thread may not even start.
+    threading.Thread(target=see_it_out, daemon=True).start()
+    watchdog = Watchdog(lambda: readings, hand_over,
+                        AGAIN_AFTER_S if 0 <= since(settings.state.get("stuck_at")) < AGAIN_AFTER_S else 0)
+    watchdog.start()
     sensors = SimulatedSensors(args.sim) if args.sim else Sensors(family)
     latest = [None]
     stopping = threading.Event()
 
     def sample_forever():
+        nonlocal readings
         while not stopping.is_set():
             started = time.monotonic()
             try:
@@ -177,6 +269,7 @@ def run(args, runtime):
                     courtesy.lift()
             except Exception:
                 log_error(runtime)
+            readings += 1
             stopping.wait(max(0.05, config["sample_s"] - (time.monotonic() - started)))
 
     # A trial run in another folder must not change what starts with Windows, nor other agents.
@@ -188,27 +281,50 @@ def run(args, runtime):
             kept.refresh()
         except (OSError, ValueError):
             log_error(runtime)  # Not a reason to go without the panel.
+    for name, share in (handed.get("shares") or {}).items():
+        try:
+            limiter.set(name, share)
+        except Exception:
+            log_error(runtime)
     titles, sessions = Titles(), {}
+    activity = None if args.sim else Activity()
+
+    def watch_agents():
+        """Only while there is someone to see it."""
+        while not stopping.is_set():
+            panel.is_open.wait()
+            activity.refresh()
+            if stopping.wait(ACTIVITY_S):
+                return
+            if not panel.is_open.is_set():
+                activity.clear()  # Or it would open on what they were doing then.
+
+    def title_of(session):
+        known = sessions.get(session)
+        if known is None and activity:  # It has asked for nothing yet.
+            known = next(((one.path,) for one in activity.sessions() if one.id == session), None)
+        return titles.name(session, *(known or ()))
+
     panel = Panel(governor, lock, lambda: latest[0], time.monotonic, settings, limiter, alerts, dock=not args.float,
                   startup=startup, auto_limit=auto_limit, was_game=lambda name: name in presence.seen,
                   game_pid=lambda: presence.game_pid, history=history, agents=agents, make_tray=Tray,
-                  title_of=lambda session: titles.name(session, *sessions.get(session, ())))
+                  title_of=title_of, activity=activity)
     panel.root.report_callback_exception = lambda *_: log_error(runtime)
     token = secrets.token_urlsafe(32)
-    server = HeadroomServer(governor, lock, token, on_quit=panel.quit_event.set, on_show=panel.show_event.set, say=panel.words,
+    server = HeadroomServer(governor, lock, token, on_quit=close_for_good, on_show=panel.show_event.set, say=panel.words,
                             on_session=lambda session, transcript, folder: sessions.update({session: (transcript, folder)}))
     server.start()
     sampler = threading.Thread(target=sample_forever, daemon=True)
-    sampler.start()
+    if activity:
+        threading.Thread(target=watch_agents, daemon=True).start()
 
-    endpoint = runtime / "endpoint.json"
-    draft = runtime / "endpoint.tmp"
-    draft.write_text(json.dumps({"port": server.port, "token": token, "pid": os.getpid(),
-                                 "version": own_version()}), "utf-8")
-    os.replace(draft, endpoint)
+    write_json(endpoint, {"port": server.port, "token": token, "pid": os.getpid(), "version": own_version()})
+    sampler.start()  # The last one: if it hangs at once, Windows may start no more threads.
     try:
         panel.run()
     finally:
+        watchdog.stop_event.set()
+        leaving.set()
         stopping.set()
         sampler.join(3)
         # Each on its own: one that fails must not leave the others undone, nor
@@ -218,11 +334,22 @@ def run(args, runtime):
                 undo()
             except Exception:
                 log_error(runtime)
+        if is_stuck or sampler.is_alive():
+            end()
     # Reached only on a deliberate close; a crash leaves the file, which is how
     # the plugin tells the two apart.
-    endpoint.unlink(missing_ok=True)
+    forget(endpoint)
     server.stop()
     sensors.close()
+    has_left.set()
+
+
+def forget(endpoint):
+    for _ in range(20):
+        try:
+            return endpoint.unlink(missing_ok=True)
+        except OSError:  # Someone is reading it.
+            time.sleep(0.05)
 
 
 def log_error(runtime):
@@ -231,12 +358,16 @@ def log_error(runtime):
     if error == last_error:  # The same fault every second says nothing new.
         return
     last_error = error
+    log_text(runtime, error)
+
+
+def log_text(runtime, text):
     log = runtime / "error.log"
     try:
         if log.exists() and log.stat().st_size > 200_000:
             log.unlink()
         with log.open("a", encoding="utf-8") as file:
-            file.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + error + "\n")
+            file.write(time.strftime("%Y-%m-%d %H:%M:%S\n") + text + "\n")
     except OSError:
         pass
 
@@ -247,18 +378,19 @@ def main():
     parser.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME)
     parser.add_argument("--sim", type=Path)
     parser.add_argument("--float", action="store_true")
+    parser.add_argument("--again", action="store_true", help=argparse.SUPPRESS)  # Started by one that got stuck.
     args = parser.parse_args()
     args.runtime.mkdir(parents=True, exist_ok=True)
     if args.launch:
         return launch(args.runtime, [a for a in sys.argv[1:] if a != "--launch"])
-    mutex = take_single_instance(args.runtime)
+    mutex = take_single_instance(args.runtime, args.again)
     if mutex is None:
         return 0
     try:
         run(args, args.runtime)
     except Exception:
         log_error(args.runtime)
-        raise
+        die()  # The readings may be stuck already.
     return 0
 
 

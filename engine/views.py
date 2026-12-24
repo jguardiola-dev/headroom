@@ -59,6 +59,9 @@ MEANINGS = {
     "blind": "Without readings there is no way to know how loaded the PC is.",
 }
 MEMORY = {"ram", "commit"}
+# What an agent is at -> how it is said. What it runs is told in the agent's own words.
+DOING = {"run": "Running a command", "edit": "Editing {what}", "read": "Reading {what}", "search": "Searching: {what}", "web": "Looking at {what}",
+         "agent": "Starting an agent: {what}", "plan": "Planning", "ask": "Waiting for your answer", "think": "Thinking", "use": "Using {what}"}
 # What a command does before what matters: naming a folder, or going to it.
 PREAMBLE = re.compile(r"""^\s*(?:(?:\w+=(?:"(?:[^"`$]|\$(?!\())*"|'[^']*'|(?:[^\s;&|`"'$]|\$(?!\())+)|\$\w+ ?= ?(?:"(?:[^"`$]|\$(?!\())*"|'[^']*')|cd (?:"(?:[^"`$]|\$(?!\())*"|'[^']*'|(?:[^\s;&|`"'$]|\$(?!\())+))\s*(?:;|&&|\n)\s*)+(?=\S)""")
 
@@ -289,7 +292,7 @@ class Views:
     def draw_jobs(self, y, state):
         s, right = self.sheet, WIDTH - PAD
         waiting, running = state["waiting"], state["running"]
-        s.text(PAD, y, self.say("Agents' jobs"), weight="bold")
+        s.text(PAD, y, self.say("Agents"), weight="bold")
         s.text(right, y + 1, self.say("{running} running · {waiting} queued", running=len(running), waiting=len(waiting)),
                size=11, color=INK_2, anchor="ne")
         most = round(self.settings.config["max_heavy"])
@@ -299,33 +302,28 @@ class Views:
         self.stepper(y + 19, label, self.settings.move_max_heavy,
                      tip="Builds, tests, installs, video... The ones over this number wait even if the PC is idle.")
         y += 42
-        rows = [("▶", job, job["ran_s"]) for job in running]
-        rows += [(f"{i}.", job, job["waited_s"]) for i, job in enumerate(waiting, 1)]
-        room = max(0, int((s.height() - 92 - y) // 35))
-        if len(rows) > room:
-            room = max(0, int((s.height() - 110 - y) // 35))
-        for mark, job, seconds in rows[:room]:
-            full = job["label"].strip()
-            shown = s.clip(PREAMBLE.sub("", full), 12, 150)
-            if "ran_s" in job:
-                if shown != full:
-                    s.tip(PAD - 6, y - 1, right + 6, y + 16, full)
-            else:
-                s.area(PAD - 6, y - 1, right + 6, y + 16, lambda job=job: self.change(lambda: self.governor.bring_first(job["ticket"])),
-                       tip=self.whole(full, shown, self.say("Click to put this job first in the queue.")))
-            s.text(PAD, y, mark, size=11, color=INK_2)
-            s.text(PAD + 18, y, shown)
-            s.text(right, y, f"{seconds:.0f}s" if seconds < 100 else f"{seconds / 60:.0f}m", color=INK_2, anchor="ne")
-            self.draw_session(y + 16, job)
-            y += 35
-        if len(rows) > room:
-            s.text(PAD + 18, y, self.say("and {count} more", count=len(rows) - room), size=11, color=INK_2)
+        blocks = self.agent_blocks(state)
+        end = s.height() - 96
+        for i, (job, rows) in enumerate(blocks):
+            is_last = i == len(blocks) - 1
+            if y + 18 + 17 * len(rows) + (0 if is_last else 18) > end:
+                room = int((end - 18 - 18 - y) // 17)
+                if room < min(2, len(rows)):
+                    more = sum(1 for _, others in blocks[i:] if others)
+                    if more:  # The rest do nothing now.
+                        s.text(PAD + 18, y, self.say("and {count} more", count=more), size=11, color=INK_2)
+                    break
+                if room < len(rows):
+                    more = self.say("and {count} more", count=len(rows) - room + 1)
+                    rows = rows[:room - 1] + [("", more, more, None, INK_2, None)]
+            self.draw_session(y, job)
             y += 18
-        if not rows:
-            y = s.text(PAD, y, self.say("Nothing running or queued"), color=INK_2) + 8
-        for session in state["idle_sessions"][:max(0, int((s.height() - 96 - y) // 18))]:
-            self.draw_session(y, session)
-            y += 18
+            for row in rows:
+                self.draw_row(y, *row)
+                y += 17
+            y += 6 if rows else 0
+        if not blocks:
+            s.text(PAD, y, self.say("Nothing running or queued"), color=INK_2)
 
         y = s.height() - 88
         is_held = state["status"] == "manual"
@@ -336,6 +334,65 @@ class Views:
                  tip=self.say("Starts the first job of the queue now, even over the limits." if waiting else "Nothing is queued."),
                  color=INK if waiting else INK_2)
 
+    def agent_blocks(self, state):
+        """[(what names the session, its rows)]: those with jobs first, then those at work, then the rest."""
+        blocks = {}
+
+        def rows_of(session, agent="Claude"):
+            known = {"session": session, "agent": agent, "preferred": session in state["preferred"]}
+            return blocks.setdefault((session, "" if session else agent), (known, []))[1]
+
+        for job in state["running"]:
+            rows_of(job["session"], job["agent"]).append(("▶", *self.job_text(job), job["ran_s"], INK_2, None))
+        for i, job in enumerate(state["waiting"], 1):
+            text, whole = self.job_text(job)
+            rows_of(job["session"], job["agent"]).append((
+                f"{i}.", text, "\n\n".join((whole, self.say("Click to put this job first in the queue."))), job["waited_s"], FILL["near"][0],
+                lambda ticket=job["ticket"]: self.change(lambda: self.governor.bring_first(ticket))))
+        for one in self.activity.sessions() if self.activity else []:
+            if one.state == "done" and not one.helpers:
+                continue
+            rows = rows_of(one.id)
+            text = self.doing(one.action)
+            # A command that Headroom holds or let through has its row already.
+            is_told = one.action and one.action.verb == "run" and (rows if not one.action.what else text in [row[1] for row in rows])
+            if text and not is_told:
+                is_asking = one.state == "asking"
+                rows.append(("?" if is_asking else "•", text, text, time.time() - one.action.since, FILL["near"][0] if is_asking else INK_2, None))
+            for helper in one.helpers:
+                task, now = helper.task or helper.kind or self.say("An agent"), self.doing(helper.action)
+                rows.append(("↳", task, "\n\n".join(filter(None, (task, helper.kind if helper.kind != task else "", now))),
+                             time.time() - helper.action.since if helper.action else None, INK_2, None))
+        for one in state["idle_sessions"]:
+            rows_of(one["session"], one["agent"])
+        return list(blocks.values())
+
+    def job_text(self, job):
+        """What a job is for, if its agent said so, or else its command; and all of it."""
+        order = job["label"].strip()
+        told = self.activity.told(job["session"], order) if self.activity else None
+        return (told, f"{told}\n\n{order}") if told else (PREAMBLE.sub("", order), order)
+
+    def doing(self, action):
+        if action is None:
+            return ""
+        return action.what if action.verb == "run" and action.what else self.say(DOING.get(action.verb, "Working"), what=action.what)
+
+    def draw_row(self, y, mark, text, whole, seconds, color, action):
+        """One thing a session is doing."""
+        s, right = self.sheet, WIDTH - PAD
+        left = PAD + 32
+        shown = s.clip(" ".join(text.split()), 11, right - left - 34)
+        if action:
+            s.area(PAD + 12, y - 1, right + 6, y + 15, action, tip=whole)
+        elif shown != whole:
+            s.tip(PAD + 12, y - 1, right + 6, y + 15, whole)
+        s.text(PAD + 18, y, mark, size=11, color=color)
+        s.text(left, y, shown, size=11, color=INK_2)
+        if seconds is not None:
+            seconds = max(0, seconds)
+            s.text(right, y, f"{seconds:.0f}s" if seconds < 100 else f"{seconds / 60:.0f}m", size=11, color=INK_2, anchor="ne")
+
     def draw_session(self, y, job):
         """The session's name, with the star that puts it first."""
         s, right, is_first = self.sheet, WIDTH - PAD, job["preferred"]
@@ -345,7 +402,7 @@ class Views:
                lambda: self.change(lambda: self.governor.prefer(job["session"], not is_first)),
                tip=self.whole(full, shown, self.say("Click to give this session priority: its jobs go first until you click again.")))
         s.text(PAD, y - 1, "★" if is_first else "☆", color=FILL["near"][0] if is_first else INK_2)
-        s.text(PAD + 18, y, shown, size=11, color=INK if is_first else INK_2)
+        s.text(PAD + 18, y, shown, size=11)
 
     def session(self, job):
         title = self.title_of(job["session"])
