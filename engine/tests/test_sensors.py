@@ -3,6 +3,7 @@ import json
 import mmap
 import os
 import socket
+import struct
 import sys
 import tempfile
 import time
@@ -283,6 +284,60 @@ class PowerTest(unittest.TestCase):
         one._nvml.power = lambda: (172.0, 180.0)
         one._read_gpu(sample)
         self.assertEqual((sample.gpu_watts, sample.gpu_watts_limit), (172.0, 180.0))
+
+
+class WaitingTest(unittest.TestCase):
+    def setUp(self):
+        without_lhm(self)
+        self.sensors = sensors.Sensors()
+        self.addCleanup(self.sensors.close)
+
+    def windows_tells(self, *processes):
+        """processes: (pid, the state of each thread)."""
+        raw = b""
+        for index, (pid, states) in enumerate(processes):
+            size = 256 + 80 * len(states)
+            head = bytearray(256)
+            struct.pack_into("<II", head, 0, size if index < len(processes) - 1 else 0, len(states))
+            struct.pack_into("<Q", head, 80, pid)
+            raw += bytes(head) + b"".join(bytes(68) + struct.pack("<II", state, 1) + bytes(4) for state in states)
+
+        def query(kind, buffer, size, needed):
+            buffer[:len(raw)] = raw
+            return 0
+        self.sensors._query = query
+
+    def test_only_threads_waiting_for_a_processor_count(self):
+        self.windows_tells((0, [1, 1, 2]), (40, [1, 5, 2, 7]), (44, []), (48, [5, 3, 1, 5, 5]))
+        list(self.sensors._process_snapshot())
+        self.assertEqual(self.sensors._ready, 4)
+
+    def test_windows_lays_the_threads_out_like_that(self):
+        list(self.sensors._process_snapshot())
+        data, offset, seen = self.sensors._buffer.raw, 0, 0
+        while True:
+            step, threads = struct.unpack_from("<II", data, offset)
+            pid = struct.unpack_from("<Q", data, offset + 80)[0]
+            for first in range(offset + 256, offset + 256 + 80 * threads, 80):
+                self.assertEqual(struct.unpack_from("<Q", data, first + 40)[0], pid)
+                self.assertLess(struct.unpack_from("<I", data, first + 68)[0], 10)
+                seen += 1
+            if not step:
+                break
+            offset += step
+        self.assertGreater(seen, 50)
+
+    def test_it_is_the_average_of_the_last_few(self):
+        self.sensors._waiting.clear()
+        for waiting in (900, 0, 10, 20, 30, 40):
+            self.windows_tells((40, [1] * waiting))
+            self.sensors._read_procs(None, None)
+        sample = self.sensors.read()  # It sees 40 more, and forgets the 0.
+        self.assertEqual((sample.cpu_threads, sample.cpu_waiting), (os.cpu_count(), 28))
+
+    def test_nothing_old_is_told_when_windows_does_not_answer(self):
+        self.sensors._query = lambda *a: 0xC0000001
+        self.assertIsNone(self.sensors.read().cpu_waiting)
 
 
 class CoreTempTest(unittest.TestCase):

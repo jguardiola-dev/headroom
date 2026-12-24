@@ -8,6 +8,7 @@ import re
 import struct
 import threading
 import time
+from collections import deque
 from ctypes import wintypes
 from dataclasses import dataclass, field, fields, replace
 
@@ -28,6 +29,10 @@ _PRIVATE_WS = struct.Struct("<q")       # 8
 _TIMES = struct.Struct("<qqq")          # 32: create, user, kernel
 _NAME = struct.Struct("<H6xQ")          # 56: UNICODE_STRING length, buffer
 _PID = struct.Struct("<Q")              # 80, and the parent's at 88
+# After each process come its threads, whose state is one of these while they wait for a processor.
+_THREADS, _THREAD, _STATE = 256, 80, 68
+READY = (1, 3, 7)  # Ready, standby, deferred ready.
+WAITING_SAMPLES = 5  # Each is one instant, so it takes a few to mean something.
 
 FILE_MAP_READ = 4
 
@@ -67,6 +72,8 @@ class Sample:
     t: float
     cpu: float | None = None
     cpu_temp: float | None = None
+    cpu_threads: int | None = None
+    cpu_waiting: float | None = None  # Threads with work to do and no processor to do it on, on average.
     gpu: float | None = None
     gpu_temp: float | None = None
     vram: float | None = None
@@ -381,6 +388,8 @@ class Sensors:
         except (OSError, AttributeError):
             self._engines = None
         self._ncpu = os.cpu_count() or 1
+        self._ready = 0
+        self._waiting = deque(maxlen=WAITING_SAMPLES)
         self._kernel32 = None
         self._query = None
         self._buffer = None
@@ -431,6 +440,9 @@ class Sensors:
         self._read_gpu(sample)
         sample.procs, sample.top = self._read_procs(times, total_ram)
         sample.work_ram, sample.work_commit = self._work
+        sample.cpu_threads = self._ncpu
+        if self._waiting:
+            sample.cpu_waiting = sum(self._waiting) / len(self._waiting)
         # Windows itself offers no CPU temperature; these two programs do.
         if self._kernel32 is not None:
             sample.cpu_temp = read_core_temp(self._kernel32)
@@ -556,7 +568,7 @@ class Sensors:
         buffer = self._buffer
         base = ctypes.addressof(buffer)
         view = memoryview(buffer).cast("B")
-        offset = 0
+        offset = ready = 0
         while True:
             step = _NEXT.unpack_from(view, offset)[0]
             private = _PRIVATE_WS.unpack_from(view, offset + 8)[0]
@@ -565,6 +577,11 @@ class Sensors:
             length, pointer = _NAME.unpack_from(view, offset + 56)
             pid = _PID.unpack_from(view, offset + 80)[0]
             parent = _PID.unpack_from(view, offset + 88)[0]
+            if pid:
+                threads = _NEXT.unpack_from(view, offset + 4)[0]
+                first = offset + _THREADS + _STATE
+                states = bytes(view[first:first + threads * _THREAD:_THREAD])
+                ready += sum(states.count(state) for state in READY)
             if pid == 0:
                 name = "Idle"
             elif pointer:
@@ -574,6 +591,7 @@ class Sensors:
                 name = "?"
             yield pid, created, user + kernel, private, name, parent, committed
             if not step:
+                self._ready = ready
                 return
             offset += step
 
@@ -592,7 +610,9 @@ class Sensors:
         try:
             processes = list(self._process_snapshot())
         except (OSError, struct.error):
+            self._waiting.clear()
             return [], _no_top()
+        self._waiting.append(self._ready)
         self.family.update([(pid, parent, created, name)
                             for pid, created, _, _, name, parent, _ in processes])
         work = self.family.agent_work()

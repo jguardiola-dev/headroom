@@ -81,6 +81,18 @@ class PanelTest(unittest.TestCase):
                 self.assertIn(told, self.texts())
             self.assertIn("GPU usage", self.texts())
 
+    def test_whether_the_processor_can_take_more(self):
+        for cpu, waiting, told in ((40, 30, "9 of 16 threads free"), (94.9, 3, "1 of 16 threads free"), (97, 4.4, "full, 4 threads wait"),
+                                   (100, 16.4, "full, 16 threads wait"), (100, 40, "overloaded, 40 wait"), (100, 1, "full"), (100, None, "full")):
+            self.sample = Sample(t=time.monotonic(), cpu=cpu, ram=50, cpu_threads=16, cpu_waiting=waiting)
+            self.assertEqual(self.panel.room(self.sample), told)
+            self.governor = Governor(self.settings.config)
+            self.panel.governor = self.governor
+            self.governor.observe(self.sample)
+            self.panel.draw()
+            if self.panel.sheet.height() >= 800:
+                self.assertIn(told, self.texts())
+
     def click(self, label, surface=None):
         surface = surface or self.panel.sheet
         canvas = surface.canvas

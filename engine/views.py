@@ -43,6 +43,8 @@ METER_TIPS = {
     "commit": "Memory promised to programs, counting what is on disk. When it runs out, programs close by themselves.",
 }
 WATTS_TIP = "It draws {watts}. With its power limited it may be busy all the time and still draw little. Watts hold nothing."
+FULL = 95  # From here on nothing is really free, and what counts is how much waits.
+ROOM_TIP = "Now: {room}. Full is making the most of it, but with more than {threads} threads waiting each goes at less than half speed."
 OPTION_LABELS = {"gpu": "GPU", "cpu_temp": "CPU heat", "gpu_temp": "GPU heat", "vram": "GPU mem."}
 UNITS = {key: unit for key, _, unit in METERS}
 PEAK_NAMES = {key: label for key, label, _ in METERS}
@@ -158,12 +160,16 @@ class Views:
         def gb(used, total):
             return self.say("{used} of {total} GB", used=f"{used:.1f}", total=f"{total:.0f}") if used is not None and total else ""
 
-        details, watts = {}, ""
+        details, told = {}, {}
         if sample and sample.gpu_watts is not None:
             watts = f"{sample.gpu_watts:.0f} W"
             if sample.gpu_watts_limit:
                 watts = self.say("{used} of {total} W ({share}%)", used=f"{sample.gpu_watts:.0f}", total=f"{sample.gpu_watts_limit:.0f}",
                                  share=f"{100 * sample.gpu_watts / sample.gpu_watts_limit:.0f}")
+            told["gpu"] = watts, self.say(WATTS_TIP, watts=watts)
+        if sample and sample.cpu is not None and sample.cpu_threads:
+            room = self.room(sample)
+            told["cpu"] = room, self.say(ROOM_TIP, room=room, threads=sample.cpu_threads)
         if sample:
             details = {"ram": gb(sample.ram_used_gb, sample.ram_total_gb),
                        "vram": gb(sample.vram_used_gb, sample.vram_total_gb)}
@@ -172,7 +178,7 @@ class Views:
         if commit and commit["over"]:
             meters = METERS + [("commit", "Committed memory", "%")]
         for key, label, unit in meters:
-            y = self.meter(y, key, self.say(label), unit, state["metrics"].get(key), details.get(key, ""), watts if key == "gpu" else "")
+            y = self.meter(y, key, self.say(label), unit, state["metrics"].get(key), details.get(key, ""), *told.get(key, ()))
         y = s.rule(y)
 
         y = self.draw_programs(y, sample.procs if sample else [])
@@ -181,6 +187,15 @@ class Views:
 
     def reasons(self, state):
         return [self.say(self.templates[key], **params) for key, params in state["notes"]]
+
+    def room(self, sample):
+        """Whether the processor can take more. What waits says nothing until it is full: work kept to a few threads waits too."""
+        threads, waiting = sample.cpu_threads, round(sample.cpu_waiting or 0)
+        if sample.cpu < FULL:
+            return self.say("{free} of {threads} threads free", free=max(1, int(threads * (1 - sample.cpu / 100))), threads=threads)
+        if waiting < 2:
+            return self.say("full")
+        return self.say("overloaded, {count} wait" if waiting > threads else "full, {count} threads wait", count=waiting)
 
     def draw_mode(self, y, mode):
         s, right = self.sheet, WIDTH - PAD
@@ -204,12 +219,12 @@ class Views:
             s.tip(PAD, y, right + 6, end + 2, self.say(tip))
         return end
 
-    def meter(self, y, key, label, unit, metric, detail, watts=""):
-        """watts takes the place of the state, which the color of the bar and the ▲ at the limit still tell."""
+    def meter(self, y, key, label, unit, metric, detail, told="", more=""):
+        """told takes the place of the state, which the color of the bar and the ▲ at the limit still tell."""
         s, right = self.sheet, WIDTH - PAD
         value = metric["value"] if metric else None
         s.tip(PAD - 6, y - 2, right + 6, y + (20 if value is None else 30), self.say(NO_HEAT if value is None and key == "cpu_temp" else METER_TIPS[key])
-              + (" " + self.say(WATTS_TIP, watts=watts) if watts else ""))
+              + (" " + more if more and value is not None else ""))
         if value is None:
             s.text(PAD, y, label, color=INK_2)
             s.text(right, y, self.say("no sensor"), color=INK_2, anchor="ne")
@@ -219,8 +234,8 @@ class Views:
         note = {"over": self.say("▲ over limit"), "near": self.say("near limit"), "ok": detail}[state]
         if metric.get("ignored"):
             state, note = "ok", self.say("used by the game")
-        elif watts:
-            note = watts
+        elif told:
+            note = told
         fill, track = FILL[state]
         s.text(PAD, y, label)
         s.text(right, y - 2, f"{value:.0f}{unit}", size=14, weight="bold", anchor="ne")
@@ -234,7 +249,7 @@ class Views:
             return top + 14
         s.text(PAD, top + 9, note, size=11, color=INK_2)
         limit = self.say("limit {value}", value=f"{metric['pause']:.0f}{unit}")
-        self.stepper(top + 8, f"▲ {limit}" if watts and state == "over" else limit, lambda by: self.settings.move_limit(key, by),
+        self.stepper(top + 8, f"▲ {limit}" if told and state == "over" else limit, lambda by: self.settings.move_limit(key, by),
                      tip="Moves where holding starts. Where it ends moves with it.")
         return top + 34
 

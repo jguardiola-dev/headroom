@@ -22,6 +22,8 @@ ES = {
     "no sensor": "sin sensor", "▲ over limit": "▲ sobre el límite", "near limit": "cerca del límite", "limit {value}": "límite {value}",
     "used by the game": "la usa el juego", "{used} of {total} GB": "{used} de {total} GB",
     "{used} of {total} W ({share}%)": "{used} de {total} W ({share} %)",
+    "{free} of {threads} threads free": "{free} de {threads} hilos libres", "full": "a tope",
+    "full, {count} threads wait": "a tope, {count} hilos esperan", "overloaded, {count} wait": "saturada, {count} esperan",
     # Programs
     "Heaviest programs": "Lo que más gasta", "Click one to limit its CPU": "Clic en uno para limitar su CPU",
     "limited to {some} of {all} threads": "limitado a {some} de {all} hilos de CPU", "slowed for now: {some} of {all} threads": "frenado: {some} de {all} hilos",
@@ -83,6 +85,8 @@ ES = {
         "Cuánto tiempo está ocupada la gráfica. Mientras juegas no cuenta: lo normal es que el juego la llene.",
     "It draws {watts}. With its power limited it may be busy all the time and still draw little. Watts hold nothing.":
         "Gasta {watts}. Con la potencia limitada puede estar siempre ocupada y gastar poco. Los vatios no retienen nada.",
+    "Now: {room}. Full is making the most of it, but with more than {threads} threads waiting each goes at less than half speed.":
+        "Ahora: {room}. Ir a tope es aprovecharlo, pero si esperan más de {threads} hilos cada uno va a menos de la mitad de velocidad.",
     "The graphics card's own memory. When it runs out, games and video stutter.":
         "La memoria propia de la gráfica. Si se acaba, los juegos y el vídeo van a tirones.",
     "Memory in use. When it runs out, Windows moves it to disk and everything crawls.":
