@@ -1,6 +1,6 @@
 {
   "name": "headroom",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Windows tray icon and Claude Code plugin: shows heat, CPU, GPU, memory and what your agents are doing, and holds back their new jobs while the PC is over its limits",
   "author": { "name": "jguardiola-dev" },
   "homepage": "https://github.com/jguardiola-dev/headroom"

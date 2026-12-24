@@ -79,6 +79,8 @@ class Sample:
     ram_total_gb: float | None = None
     vram_used_gb: float | None = None
     vram_total_gb: float | None = None
+    gpu_watts: float | None = None
+    gpu_watts_limit: float | None = None  # What it is allowed now, which other programs may change at any time.
     procs: list = field(default_factory=list)
     # The single biggest group of all for "cpu", "gpu" and "ram", or None.
     top: dict = field(default_factory=_no_top)
@@ -142,6 +144,19 @@ class _Nvml:
                 or not value.total):
             return None
         return value.used, value.total
+
+    def power(self):
+        """Watts drawn and allowed, None for what it does not say: many laptops have no limit to tell."""
+        return self._watts("nvmlDeviceGetPowerUsage"), self._watts("nvmlDeviceGetEnforcedPowerLimit") or None
+
+    def _watts(self, name):
+        value = ctypes.c_uint()
+        try:  # Only shown: whatever goes wrong here must not cost the readings that hold work.
+            if getattr(self.lib, name)(self.device, ctypes.byref(value)) != 0:
+                return None
+        except (AttributeError, OSError):
+            return None
+        return value.value / 1000
 
     def close(self):
         self.lib.nvmlShutdown()
@@ -509,6 +524,7 @@ class Sensors:
             sample.gpu_temp = self._nvml.temperature()
             sample.gpu = self._nvml.utilization()
             memory = self._nvml.memory()
+            sample.gpu_watts, sample.gpu_watts_limit = self._nvml.power()
         except OSError:
             memory = None
         if memory is not None:

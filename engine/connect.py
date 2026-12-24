@@ -9,6 +9,8 @@ import shutil
 from pathlib import Path
 from typing import NamedTuple
 
+from settings import write_whole
+
 NAMES = {"opencode": "opencode", "antigravity": "Antigravity", "codex": "Codex"}
 EVENTS = ("PreToolUse", "PostToolUse")
 # Longer than the gate holds a command before refusing it.
@@ -42,10 +44,7 @@ def _read_json(path):
 
 def _write(path, text):
     # A linked config file stays linked.
-    target = Path(os.path.realpath(path))
-    draft = target.with_name(target.name + ".tmp")
-    draft.write_text(text, "utf-8", newline="\n")
-    os.replace(draft, target)
+    write_whole(Path(os.path.realpath(path)), text, newline="\n")
 
 
 def _groups(data, path):

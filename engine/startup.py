@@ -1,8 +1,9 @@
 """Opening the panel when the user signs in to Windows."""
-import os
 import sys
 import winreg
 from pathlib import Path
+
+from settings import write_whole
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 # Where the Task Manager notes what it turned off: the first byte is odd then.
@@ -52,9 +53,7 @@ class Startup:
         except (OSError, ValueError):
             pass
         self.launcher.parent.mkdir(parents=True, exist_ok=True)
-        draft = self.launcher.with_suffix(".tmp")
-        draft.write_text(self.text, "utf-8")
-        os.replace(draft, self.launcher)
+        write_whole(self.launcher, self.text)
 
     def set(self, on):
         if on:

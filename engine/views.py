@@ -29,7 +29,7 @@ METERS = [
     ("cpu_temp", "CPU temperature", "°C"),
     ("gpu_temp", "GPU temperature", "°C"),
     ("cpu", "CPU", "%"),
-    ("gpu", "GPU", "%"),
+    ("gpu", "GPU usage", "%"),
     ("vram", "GPU memory", "%"),
     ("ram", "Memory", "%"),
 ]
@@ -37,12 +37,13 @@ METER_TIPS = {
     "cpu_temp": "How hot the processor is. Above the limit, the white mark, new work waits until it cools.",
     "gpu_temp": "How hot the graphics card is. Above the limit new work waits. In a game only its safe maximum counts.",
     "cpu": "How much of the processor is in use. Above the limit heavy jobs wait; what is running goes on.",
-    "gpu": "How much of the graphics card is in use. It is not counted while you play: the game is meant to fill it.",
+    "gpu": "How much of the time the graphics card is busy. It is not counted while you play: the game is meant to fill it.",
     "vram": "The graphics card's own memory. When it runs out, games and video stutter.",
     "ram": "Memory in use. When it runs out, Windows moves it to disk and everything crawls.",
     "commit": "Memory promised to programs, counting what is on disk. When it runs out, programs close by themselves.",
 }
-OPTION_LABELS = {"cpu_temp": "CPU heat", "gpu_temp": "GPU heat", "vram": "GPU mem."}
+WATTS_TIP = "It draws {watts}. With its power limited it may be busy all the time and still draw little. Watts hold nothing."
+OPTION_LABELS = {"gpu": "GPU", "cpu_temp": "CPU heat", "gpu_temp": "GPU heat", "vram": "GPU mem."}
 UNITS = {key: unit for key, _, unit in METERS}
 PEAK_NAMES = {key: label for key, label, _ in METERS}
 NO_HEAT = "No reading, so heat does not hold anything. Open Core Temp, or LibreHardwareMonitor with its web server on."
@@ -157,7 +158,12 @@ class Views:
         def gb(used, total):
             return self.say("{used} of {total} GB", used=f"{used:.1f}", total=f"{total:.0f}") if used is not None and total else ""
 
-        details = {}
+        details, watts = {}, ""
+        if sample and sample.gpu_watts is not None:
+            watts = f"{sample.gpu_watts:.0f} W"
+            if sample.gpu_watts_limit:
+                watts = self.say("{used} of {total} W ({share}%)", used=f"{sample.gpu_watts:.0f}", total=f"{sample.gpu_watts_limit:.0f}",
+                                 share=f"{100 * sample.gpu_watts / sample.gpu_watts_limit:.0f}")
         if sample:
             details = {"ram": gb(sample.ram_used_gb, sample.ram_total_gb),
                        "vram": gb(sample.vram_used_gb, sample.vram_total_gb)}
@@ -166,7 +172,7 @@ class Views:
         if commit and commit["over"]:
             meters = METERS + [("commit", "Committed memory", "%")]
         for key, label, unit in meters:
-            y = self.meter(y, key, self.say(label), unit, state["metrics"].get(key), details.get(key, ""))
+            y = self.meter(y, key, self.say(label), unit, state["metrics"].get(key), details.get(key, ""), watts if key == "gpu" else "")
         y = s.rule(y)
 
         y = self.draw_programs(y, sample.procs if sample else [])
@@ -198,10 +204,12 @@ class Views:
             s.tip(PAD, y, right + 6, end + 2, self.say(tip))
         return end
 
-    def meter(self, y, key, label, unit, metric, detail):
+    def meter(self, y, key, label, unit, metric, detail, watts=""):
+        """watts takes the place of the state, which the color of the bar and the ▲ at the limit still tell."""
         s, right = self.sheet, WIDTH - PAD
         value = metric["value"] if metric else None
-        s.tip(PAD - 6, y - 2, right + 6, y + (20 if value is None else 30), self.say(NO_HEAT if value is None and key == "cpu_temp" else METER_TIPS[key]))
+        s.tip(PAD - 6, y - 2, right + 6, y + (20 if value is None else 30), self.say(NO_HEAT if value is None and key == "cpu_temp" else METER_TIPS[key])
+              + (" " + self.say(WATTS_TIP, watts=watts) if watts else ""))
         if value is None:
             s.text(PAD, y, label, color=INK_2)
             s.text(right, y, self.say("no sensor"), color=INK_2, anchor="ne")
@@ -211,6 +219,8 @@ class Views:
         note = {"over": self.say("▲ over limit"), "near": self.say("near limit"), "ok": detail}[state]
         if metric.get("ignored"):
             state, note = "ok", self.say("used by the game")
+        elif watts:
+            note = watts
         fill, track = FILL[state]
         s.text(PAD, y, label)
         s.text(right, y - 2, f"{value:.0f}{unit}", size=14, weight="bold", anchor="ne")
@@ -223,7 +233,8 @@ class Views:
         if s.height() < 800:  # The jobs would not fit; the limits are in the options too.
             return top + 14
         s.text(PAD, top + 9, note, size=11, color=INK_2)
-        self.stepper(top + 8, self.say("limit {value}", value=f"{metric['pause']:.0f}{unit}"), lambda by: self.settings.move_limit(key, by),
+        limit = self.say("limit {value}", value=f"{metric['pause']:.0f}{unit}")
+        self.stepper(top + 8, f"▲ {limit}" if watts and state == "over" else limit, lambda by: self.settings.move_limit(key, by),
                      tip="Moves where holding starts. Where it ends moves with it.")
         return top + 34
 

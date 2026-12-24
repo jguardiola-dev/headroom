@@ -128,7 +128,7 @@ class HistoryTest(unittest.TestCase):
             self.see(30)
         save.assert_not_called()
         self.history.close()
-        self.assertFalse(os.path.exists(self.path + ".tmp"))
+        self.assertEqual([name for name in os.listdir(os.path.dirname(self.path)) if name.endswith(".tmp")], [])
 
     def test_restart(self):
         self.see(5)

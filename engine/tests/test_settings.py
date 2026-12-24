@@ -1,8 +1,10 @@
 import json
+import os
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -89,6 +91,15 @@ class SettingsTest(unittest.TestCase):
             threading.Timer(0.03, reader.close).start()
             write_json(path, {"a": 1})
             self.assertEqual(json.loads(path.read_text("utf-8")), {"a": 1})
+
+    def test_what_it_holds_reaches_the_disk_before_its_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, done = Path(folder) / "state.json", []
+            fsync, replace = os.fsync, os.replace
+            with mock.patch("os.fsync", lambda file: (done.append(("fsync", os.fstat(file).st_size)), fsync(file))), \
+                    mock.patch("os.replace", lambda *names: (done.append("replace"), replace(*names))):
+                write_json(path, {"a": 1})
+            self.assertEqual(done, [("fsync", path.stat().st_size), "replace"])
 
     def test_an_older_auto_limit_keeps_meaning_the_users_own_group(self):
         self.write({"auto_limit": ["chrome.exe"]})

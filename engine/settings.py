@@ -22,8 +22,16 @@ OPPOSITES = {"games": "not_games", "not_games": "games"}
 
 
 def write_json(path, value):
-    draft = path.with_suffix(".tmp")
-    draft.write_text(json.dumps(value, indent=2), "utf-8")
+    write_whole(path, json.dumps(value, indent=2))
+
+
+def write_whole(path, text, newline=None):
+    """The file ends up with all of it or as it was, even if the power goes."""
+    draft = path.with_name(path.name + ".tmp")
+    with open(draft, "w", encoding="utf-8", newline=newline) as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())  # Or the new name may reach the disk before what it holds: a file of zeros.
     for left in reversed(range(5)):
         try:
             os.replace(draft, path)

@@ -238,6 +238,7 @@ class NvmlRetryTest(unittest.TestCase):
         broken = mock.Mock()
         for method in (broken.temperature, broken.utilization, broken.memory):
             method.return_value = None
+        broken.power.return_value = None, None
         self.sensors._close_nvml()
         self.sensors._nvml = broken
         sample = sensors.Sample(t=0.0)
@@ -249,6 +250,39 @@ class NvmlRetryTest(unittest.TestCase):
             self.sensors._read_gpu(sample)
             opening.assert_called_once()
             self.assertEqual(self.sensors._nvml_retry_at, 1035.0)
+
+
+class PowerTest(unittest.TestCase):
+    def nvml(self, drawn=172000, allowed=180000, code=0):
+        def give(value):
+            def call(device, to):
+                to._obj.value = value
+                return code
+            return call
+        one = object.__new__(sensors._Nvml)
+        one.device = None
+        one.lib = mock.Mock(nvmlDeviceGetPowerUsage=give(drawn), nvmlDeviceGetEnforcedPowerLimit=give(allowed))
+        return one
+
+    def test_the_watts_drawn_and_allowed(self):
+        self.assertEqual(self.nvml().power(), (172.0, 180.0))
+        self.assertEqual(self.nvml(allowed=0).power(), (172.0, None))
+        self.assertEqual(self.nvml(code=3).power(), (None, None))  # Not supported.
+        one = self.nvml()
+        one.lib = mock.Mock(spec=["nvmlDeviceGetPowerUsage"], nvmlDeviceGetPowerUsage=mock.Mock(side_effect=OSError))
+        self.assertEqual(one.power(), (None, None))  # An old driver, and one that fails.
+
+    def test_a_card_that_does_not_say_keeps_the_rest(self):
+        without_lhm(self)
+        one = sensors.Sensors()
+        self.addCleanup(one.close)
+        one._nvml = mock.Mock(temperature=lambda: 60.0, utilization=lambda: 99.0, memory=lambda: (1, 2), power=lambda: (None, None))
+        sample = sensors.Sample(t=0.0)
+        one._read_gpu(sample)
+        self.assertEqual((sample.gpu, sample.vram, sample.gpu_watts, sample.gpu_watts_limit), (99.0, 50.0, None, None))
+        one._nvml.power = lambda: (172.0, 180.0)
+        one._read_gpu(sample)
+        self.assertEqual((sample.gpu_watts, sample.gpu_watts_limit), (172.0, 180.0))
 
 
 class CoreTempTest(unittest.TestCase):

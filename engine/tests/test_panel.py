@@ -70,6 +70,17 @@ class PanelTest(unittest.TestCase):
         self.panel.root.update()
         self.panel.draw()
 
+    def test_the_watts_of_the_card_are_told_even_over_the_limit(self):
+        for gpu, watts, told in ((20, (30, 180), "30 of 180 W (17%)"), (99, (172, 180), "172 of 180 W (96%)"), (99, (30, None), "30 W"), (99, (None, None), "▲ over limit")):
+            self.sample = Sample(t=time.monotonic(), cpu=5, ram=50, gpu=gpu, gpu_watts=watts[0], gpu_watts_limit=watts[1])
+            self.governor = Governor(self.settings.config)
+            self.panel.governor = self.governor
+            self.governor.observe(self.sample)
+            self.panel.draw()
+            if self.panel.sheet.height() >= 800:  # On a short screen only the tip tells them.
+                self.assertIn(told, self.texts())
+            self.assertIn("GPU usage", self.texts())
+
     def click(self, label, surface=None):
         surface = surface or self.panel.sheet
         canvas = surface.canvas

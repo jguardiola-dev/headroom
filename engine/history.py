@@ -6,6 +6,9 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
+
+from settings import write_whole
 
 PEAK_METRICS = ("cpu", "gpu", "cpu_temp", "gpu_temp", "ram", "vram")
 LINE_METRICS = ("cpu", "gpu", "cpu_temp", "gpu_temp")
@@ -137,12 +140,9 @@ class History:
         with self._write_lock:
             with self.lock:
                 text = json.dumps({"saved": self.wall(), "peaks": self._peaks, "minutes": self._minutes})
-            draft = self.path + ".tmp"
             try:
                 os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-                with open(draft, "w", encoding="utf-8") as handle:
-                    handle.write(text)
-                os.replace(draft, self.path)
+                write_whole(Path(self.path), text)
             except OSError:
                 pass  # History is a nicety: the next save tries again.
 

@@ -8,7 +8,7 @@ STATES = {"ok": "New work can start", "tight": "Heavy jobs are waiting", "holdin
 ES = {
     # Names
     "CPU temp": "CPU", "GPU temp": "GPU", "RAM": "memoria", "Commit": "memoria comprometida", "VRAM": "memoria de la GPU",
-    "CPU temperature": "Temperatura de la CPU", "GPU temperature": "Temperatura de la GPU", "GPU memory": "Memoria de la GPU",
+    "CPU temperature": "Temperatura de la CPU", "GPU temperature": "Temperatura de la GPU", "GPU memory": "Memoria de la GPU", "GPU usage": "Ocupación de la GPU",
     "Memory": "Memoria", "Committed memory": "Memoria comprometida", "CPU heat": "Calor CPU", "GPU heat": "Calor GPU",
     "GPU mem.": "Mem. GPU", "Mem.": "Mem.", "{name} (agents)": "{name} (agentes)",
     # State
@@ -21,6 +21,7 @@ ES = {
     # Meters
     "no sensor": "sin sensor", "▲ over limit": "▲ sobre el límite", "near limit": "cerca del límite", "limit {value}": "límite {value}",
     "used by the game": "la usa el juego", "{used} of {total} GB": "{used} de {total} GB",
+    "{used} of {total} W ({share}%)": "{used} de {total} W ({share} %)",
     # Programs
     "Heaviest programs": "Lo que más gasta", "Click one to limit its CPU": "Clic en uno para limitar su CPU",
     "limited to {some} of {all} threads": "limitado a {some} de {all} hilos de CPU", "slowed for now: {some} of {all} threads": "frenado: {some} de {all} hilos",
@@ -78,8 +79,10 @@ ES = {
         "Lo caliente que está la gráfica. Por encima del límite, el trabajo nuevo espera. En un juego solo cuenta su máximo seguro.",
     "How much of the processor is in use. Above the limit heavy jobs wait; what is running goes on.":
         "Cuánto procesador se está usando. Por encima del límite, los trabajos pesados esperan; lo que ya está en marcha sigue.",
-    "How much of the graphics card is in use. It is not counted while you play: the game is meant to fill it.":
-        "Cuánta gráfica se está usando. Mientras juegas no cuenta: lo normal es que el juego la llene.",
+    "How much of the time the graphics card is busy. It is not counted while you play: the game is meant to fill it.":
+        "Cuánto tiempo está ocupada la gráfica. Mientras juegas no cuenta: lo normal es que el juego la llene.",
+    "It draws {watts}. With its power limited it may be busy all the time and still draw little. Watts hold nothing.":
+        "Gasta {watts}. Con la potencia limitada puede estar siempre ocupada y gastar poco. Los vatios no retienen nada.",
     "The graphics card's own memory. When it runs out, games and video stutter.":
         "La memoria propia de la gráfica. Si se acaba, los juegos y el vídeo van a tirones.",
     "Memory in use. When it runs out, Windows moves it to disk and everything crawls.":
