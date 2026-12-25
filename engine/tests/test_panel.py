@@ -350,6 +350,17 @@ class PanelTest(unittest.TestCase):
         self.click("Done")
         self.assertIsNone(self.panel.page)
 
+    def test_who_was_promised_the_most_memory(self):
+        self.sample = Sample(t=time.monotonic(), cpu=5, ram=50, commit=95, procs=[
+            Proc("chrome.exe", 31, 6.0, 4096.0, 0, 5120.0)],
+            promised=[Proc("mysqld.exe", 1, 0.0, 1.0, 0, 46080.0), Proc("chrome.exe", 31, 6.0, 4096.0, 0, 5120.0)])
+        self.governor.observe(self.sample)
+        self.panel.show_page("details")
+        shown = self.texts()
+        self.assertIn("Commit 95% (limit 90%)", shown)
+        self.assertLess(shown.index("45.0 GB"), shown.index("5.0 GB"))
+        self.assertNotIn("4.0 GB", shown)
+
     def test_what_does_not_fit_scrolls(self):
         now = time.monotonic()
         for i in range(8):

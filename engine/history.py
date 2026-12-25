@@ -10,11 +10,11 @@ from pathlib import Path
 
 from settings import write_whole
 
-PEAK_METRICS = ("cpu", "gpu", "cpu_temp", "gpu_temp", "ram", "vram")
+PEAK_METRICS = ("cpu", "gpu", "cpu_temp", "gpu_temp", "ram", "vram", "commit")
 LINE_METRICS = ("cpu", "gpu", "cpu_temp", "gpu_temp")
 # Which of sample.top is to blame for each metric.
-BLAME = {"cpu": "cpu", "cpu_temp": "cpu", "gpu": "gpu", "gpu_temp": "gpu", "vram": "gpu", "ram": "ram"}
-AMOUNT = {"cpu": "cpu", "gpu": "gpu", "ram": "ram_mb"}
+BLAME = {"cpu": "cpu", "cpu_temp": "cpu", "gpu": "gpu", "gpu_temp": "gpu", "vram": "gpu", "ram": "ram", "commit": "commit"}
+AMOUNT = {"cpu": "cpu", "gpu": "gpu", "ram": "ram_mb", "commit": "commit_mb"}
 # These two count as a peak from here even when their limit is set higher.
 FULL_METRICS, FULL = ("cpu", "gpu"), 95
 START_COUNT = 3

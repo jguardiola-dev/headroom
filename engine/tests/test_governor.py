@@ -65,6 +65,31 @@ class GovernorTest(unittest.TestCase):
         self.assertEqual(self.g.snapshot(t)["reasons"],
                          ["waiting for headroom: RAM 81% (needs 78%)"])
 
+    def test_a_hold_waits_only_for_what_got_to_its_limit(self):
+        # At 80 °C all along: with no hold on, that stops nothing.
+        self.feed(0, 3, ram=90, cpu_temp=80)
+        t = self.feed(3, 6, ram=81, cpu_temp=80)
+        self.assertEqual(self.g.snapshot(t)["reasons"], ["waiting for headroom: RAM 81% (needs 78%)"])
+        running, heavy = self.ask("heavy", t), self.ask("heavy", t)
+        self.g._grant(self.g._tickets[running], t)
+        t = self.feed(9, 5, ram=50, cpu_temp=80)
+        self.assertEqual(self.g._hold_reasons(t, "normal")[0][0], "steady")
+        self.assertEqual(self.g.poll(heavy, t)["reasons"], ["waiting for headroom: CPU temp 80°C (needs 76°C)"])
+        t = self.feed(14, 8, ram=50, cpu_temp=80)
+        self.assertEqual(self.status(self.ask("normal", t), t), "granted")
+        self.assertIn("waiting for headroom: CPU temp 80°C (needs 76°C)", self.g.poll(heavy, t)["reasons"])
+
+    def test_a_hold_waits_for_all_that_got_to_their_limit_since_it_began(self):
+        self.feed(0, 3, ram=90, cpu_temp=80)
+        self.feed(3, 3, ram=81, cpu_temp=88)
+        t = self.feed(6, 60, ram=50, cpu_temp=80)
+        self.assertEqual(self.g.snapshot(t)["reasons"], ["waiting for headroom: CPU temp 80°C (needs 76°C)"])
+        # The next hold starts afresh.
+        self.feed(66, 20, ram=50, cpu_temp=60)
+        self.feed(86, 3, ram=90, cpu_temp=80)
+        t = self.feed(89, 14, ram=50, cpu_temp=80)
+        self.assertEqual(self.g.snapshot(t)["status"], "ok")
+
     def test_resume_only_after_hold_time(self):
         self.feed(0, 3, ram=99)
         # The 3 s average is first under the resume mark at t=4, so the hold ends at t=12.
@@ -510,6 +535,22 @@ class LongRunTest(unittest.TestCase):
         jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
         self.assertIn(jobs[0], self.run_for(0, 15, jobs[:1], ram=86, work_ram=6, commit=88, work_commit=20))
         self.assertEqual(self.run_for(15, 60, jobs[1:], ram=86, work_ram=6, commit=91, work_commit=23), {})
+
+    def test_with_the_memory_full_what_windows_moves_to_disk_counts(self):
+        # It goes no higher in memory, and there is plenty that Windows can still promise.
+        jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+        self.assertIn(jobs[0], self.run_for(0, 40, jobs[:1], ram=92, work_ram=6, work_promised=20))
+        self.assertEqual(self.run_for(40, 60, jobs[1:], ram=92, work_ram=6, work_promised=32), {})
+        self.gov.release(jobs[0], 100.0)
+        self.assertIn(jobs[1], self.run_for(100, 40, jobs[1:], ram=92, work_ram=6, work_promised=32))
+
+    def test_what_is_promised_and_not_used_holds_nothing_back(self):
+        for ram, temp, promised in ((66, 87, 33), (80, 87, 33), (92, 60, 24)):
+            self.setUp()
+            jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]
+            hold = dict(ram=ram, cpu_temp=temp, work_ram=6)
+            self.assertIn(jobs[0], self.run_for(0, 40, jobs[:1], work_promised=20, **hold))
+            self.assertIn(jobs[1], self.run_for(40, 40, jobs[1:], work_promised=promised, **hold), hold)
 
     def test_a_rise_beyond_what_others_cause_counts_whoever_it_is_of(self):
         jobs = [self.gov.request("normal", "b", "x", 0.0) for _ in range(2)]

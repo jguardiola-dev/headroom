@@ -59,7 +59,7 @@ class RealSensorsTest(unittest.TestCase):
                 self.assertTrue(0 <= proc.cpu <= 101, proc)
                 self.assertTrue(0 <= proc.ram_mb < sample.ram_total_gb * 1024, proc)
                 self.assertTrue(0 <= proc.gpu <= 100, proc)
-            self.assertEqual(set(sample.top), {"cpu", "gpu", "ram"})
+            self.assertEqual(set(sample.top), {"cpu", "gpu", "ram", "commit"})
             self.assertGreaterEqual(sample.top["ram"].ram_mb, max(p.ram_mb for p in sample.procs))
 
     def test_what_agents_started_holds_a_part_of_the_memory(self):
@@ -70,6 +70,7 @@ class RealSensorsTest(unittest.TestCase):
         self.assertLess(0, sample.work_ram)
         self.assertLess(sample.work_ram, sample.ram)
         self.assertLess(0, sample.work_commit)
+        self.assertAlmostEqual(sample.work_promised * sample.ram_total_gb, sample.work_commit * self.sensors._commit_limit / sensors.GB, places=3)
         kernel32 = ctypes.WinDLL("kernel32")
         kernel32.VirtualAlloc.restype = ctypes.c_void_p
         kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
@@ -133,7 +134,7 @@ class SimulatedTest(unittest.TestCase):
             first = simulated.read()
             self.assertEqual((first.cpu, first.gpu_temp, first.ram), (42, 70.5, None))
             self.assertEqual(first.procs, [sensors.Proc("a.exe", 2, 3.5, 100.0)])
-            self.assertEqual(first.top, {"cpu": first.procs[0], "gpu": None, "ram": first.procs[0]})
+            self.assertEqual(first.top, {"cpu": first.procs[0], "gpu": None, "ram": first.procs[0], "commit": None})
 
             write('{"cpu": 9')
             time.sleep(0.02)
@@ -159,7 +160,8 @@ class GroupsTest(unittest.TestCase):
                 (10, 1, 0, 50 * sensors.MB, "Chrome.exe", 1, 0),
                 (11, 2, 0, 80 * sensors.MB, "Chrome.exe", 1, 0),
                 (12, 3, 0, 10 * sensors.MB, "Chrome.exe", 11, 0),
-                (13, 4, 0, 900 * sensors.MB, "big.exe", 1, 0)]
+                (13, 4, 0, 900 * sensors.MB, "big.exe", 1, 0),
+                (14, 6, 0, sensors.MB, "promised.exe", 1, 4000 * sensors.MB)]
         rows += [(20 + i, 5, 0, sensors.MB, "game.exe", 1, 0) for i in range(2)]
         engines = mock.Mock()
         engines.read.return_value = {20: 70.0, 21: 60.0, 10: 5.0}
@@ -171,6 +173,8 @@ class GroupsTest(unittest.TestCase):
                          [("game.exe", 2), ("big.exe", 1), ("Chrome.exe|agent", 2)])
         self.assertEqual((top["gpu"].name, top["gpu"].gpu), ("game.exe", 100.0))
         self.assertEqual(top["ram"].name, "big.exe")
+        self.assertEqual((top["commit"].name, top["commit"].commit_mb), ("promised.exe", 4000))
+        self.assertEqual(real._promised[0].name, "promised.exe")  # Though it is not among the heaviest.
         self.assertIsNone(top["cpu"])
 
     def test_gpu_takes_each_process_busiest_engine_type(self):
@@ -187,6 +191,74 @@ class GroupsTest(unittest.TestCase):
             {"name": "a.exe", "cpu": 9}, {"name": "b.exe", "gpu": 40}]})
         self.assertEqual((sample.top["cpu"].name, sample.top["gpu"].name, sample.top["ram"]),
                          ("a.exe", "b.exe", None))
+
+
+class PageFilesTest(unittest.TestCase):
+    """How far Windows can go with what it promises, not just what it can promise now. In GB."""
+
+    def most(self, *entries, now=46, ram=32, total=1000, free=500, sizes={}):
+        def usage(drive):
+            if drive not in free_of:
+                raise OSError
+            return mock.Mock(total=total * sensors.GB, free=free_of[drive] * sensors.GB)
+
+        def size(path):
+            if path.lower() not in sizes:
+                raise OSError
+            return sizes[path.lower()] * sensors.GB
+
+        free_of = free if isinstance(free, dict) else {"C:\\": free, "D:\\": free}
+        return sensors.most_commit(entries, ram * sensors.GB, now * sensors.GB, usage, size) / sensors.GB
+
+    def test_managed_by_windows(self):
+        for entry in ("?:\\pagefile.sys", "C:\\pagefile.sys", "c:\\pagefile.sys 0 0"):
+            self.assertEqual(self.most(entry, sizes={"c:\\pagefile.sys": 14}), 128, entry)
+        self.assertEqual(self.most("?:\\pagefile.sys", total=400), 82)  # An eighth of the disk.
+        self.assertEqual(self.most("?:\\pagefile.sys", ram=1, now=2), 5)
+
+    def test_sizes_set_by_hand(self):
+        self.assertEqual(self.most("C:\\pagefile.sys 2048 20480", now=34, sizes={"c:\\pagefile.sys": 2}), 52)
+        self.assertEqual(self.most("C:\\in 2 parts\\pagefile.sys 2048 20480", now=34), 52)
+
+    def test_none(self):
+        self.assertEqual((self.most(), self.most("")), (46, 46))
+
+    def test_what_fits_on_the_disk(self):
+        self.assertEqual(self.most("?:\\pagefile.sys", free=30), 66)
+        self.assertEqual(self.most("?:\\pagefile.sys", free=3), 46)
+
+    def test_the_room_of_one_disk_is_of_no_use_to_another(self):
+        full = {"C:\\": 500, "D:\\": 5}
+        self.assertEqual(self.most("C:\\pagefile.sys 1024 1024", "D:\\pagefile.sys 0 0", now=33, free=full,
+                                   sizes={"c:\\pagefile.sys": 1}), 33)
+        self.assertEqual(self.most("C:\\pagefile.sys 1024 1024", "D:\\pagefile.sys 0 0", now=33,
+                                   sizes={"c:\\pagefile.sys": 1}), 129)
+
+    def test_two_on_the_same_disk_share_its_room(self):
+        self.assertEqual(self.most("C:\\a.sys 1024 30720", "c:\\b.sys 1024 30720", now=32, free=40), 62)
+
+    def test_a_disk_that_is_gone_does_not_hide_the_rest(self):
+        self.assertEqual(self.most("E:\\pagefile.sys 0 0", "C:\\pagefile.sys 0 0"), 128)
+
+    def test_it_is_what_the_reading_is_a_share_of(self):
+        without_lhm(self)
+        real = sensors.Sensors(family=Family())
+        self.addCleanup(real.close)
+        status = sensors._MemoryStatus()
+        status.length = ctypes.sizeof(status)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        used, clock = status.total_page - status.avail_page, [100.0]
+        with mock.patch.object(sensors, "read_page_files", return_value=[]) as read, \
+                mock.patch.object(sensors, "most_commit", return_value=status.total_page * 4) as most, \
+                mock.patch.object(sensors.time, "monotonic", lambda: clock[0]):
+            for clock[0] in (100.0, 101.0, 159.0):
+                sample = real.read()
+                self.assertAlmostEqual(sample.commit, 25 * used / status.total_page, delta=2)
+            self.assertEqual(read.call_count, 1)  # Not every second.
+            for clock[0], failure in ((161.0, OSError), (222.0, AttributeError)):
+                most.side_effect = failure
+                self.assertAlmostEqual(real.read().commit, 100 * used / status.total_page, delta=8)
+            self.assertEqual(read.call_count, 3)
 
 
 class LhmTest(unittest.TestCase):

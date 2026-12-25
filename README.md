@@ -9,8 +9,8 @@ Claude Code session is doing.
 
 While a reading is over its limit, new work the agents want to start is queued. A full
 processor holds only the heavy jobs. When it is heat, memory or the GPU, small ones wait
-too, but still go one at a time, a few seconds apart. Once readings have been back to
-healthy for a few seconds, the queue is released a job at a time. Agents' work always
+too, but still go one at a time, a few seconds apart. Once what was over has been back
+to healthy for a few seconds, the queue is released a job at a time. Agents' work always
 gives way to what you are doing, and to games most of all. What is already running is
 never stopped, so one long job can still max out the PC on its own.
 
@@ -182,7 +182,8 @@ reopen the panel:
 If that file has an error, the original values are used, the strip says so, and yours is
 kept as `config.json.bad`.
 
-`pause` is where holding starts and `resume` is what every reading must fall to.
+`pause` is where holding starts. `resume` is what the readings that got there must fall to,
+and all of them for a heavy job to start next to another.
 
 ## Needs
 

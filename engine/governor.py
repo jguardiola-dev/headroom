@@ -26,7 +26,8 @@ YIELDED = ("cpu",)
 HARMLESS = ("cpu", "gpu")
 # What tells how much memory jobs take, and what that fills. All of it in use would not do:
 # the user's own programs make it swing. Of video memory there is nothing better.
-FILLS = {"work_ram": "ram", "work_commit": "commit", "vram": "vram"}
+# With the RAM full, Windows moves what they take to disk: only what they were promised still rises.
+FILLS = {"work_ram": "ram", "work_promised": "ram", "work_commit": "commit", "vram": "vram"}
 # Some of what they take cannot be told, such as what Docker does for them. Those programs do
 # not make it rise by more than this.
 SWING = 6
@@ -96,22 +97,25 @@ class _Ticket:
 
 
 class _Hold:
-    """From the first reading at its limit until all have been healthy for a while."""
+    """From the first reading at its limit until all that got there have been healthy for a while.
+    One that never did is as it would be with no hold on, when it stops nothing."""
 
     def __init__(self):
         self.is_on = False
         self.since = None  # when it began
         self.calm_since = None
         self.last_over = None  # when a reading was last at its limit
+        self.names = set()  # those that got there since it began
 
     def update(self, over, above, t, calm_s):
         """Whether it has just ended."""
         if over:
             if not self.is_on:
-                self.is_on, self.since = True, t
+                self.is_on, self.since, self.names = True, t, set()
+            self.names.update(over)
             self.calm_since, self.last_over = None, t
         elif self.is_on:
-            if above and t - self.last_over < SETTLED_S:
+            if self.names.intersection(above) and t - self.last_over < SETTLED_S:
                 self.calm_since = None
                 return False
             if self.calm_since is None:
@@ -366,6 +370,9 @@ class Governor:
             if name not in now:
                 return False
             taken, full = now[name] - level, FILLS.get(name, name)
+            # Promised is often far more than used: it only tells with the RAM full, and when it is much.
+            if name == "work_promised" and (taken <= SWING or risks.get(full, 0) < self._low(full)):
+                continue
             # With room to spare it does not matter who takes it.
             if full not in risks or risks[full] + 2 * taken < self._low(full):
                 continue
@@ -551,6 +558,8 @@ class Governor:
         if over:
             return [self._limit_reason(n) for n in over]
         above = self._above_resume(kind)
+        if kind == "normal":  # Heavy jobs wait for all of them, hold or no hold.
+            above = [n for n in above if n in self._holds[kind].names]
         if above:
             return [self._headroom_reason(n) for n in above]
         left = self.cfg["resume_hold_s"]

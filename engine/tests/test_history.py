@@ -29,7 +29,7 @@ class HistoryTest(unittest.TestCase):
     def see(self, seconds=1, metric="cpu", value=99, pause=90, program="a.exe", game=None, amount=50):
         top = Proc(program, 1, amount, amount, amount)
         for _ in range(seconds):
-            sample = Sample(t=self.now, top={"cpu": top, "gpu": top, "ram": top})
+            sample = Sample(t=self.now, top={"cpu": top, "gpu": top, "ram": top, "commit": top})
             setattr(sample, metric, value)
             self.history.observe(sample, {"metrics": {metric: {"value": value, "pause": pause}},
                                           "mode": {"game": game, "away": False}})
@@ -81,14 +81,15 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(self.history.peaks()[0]["program"], "long.exe")
 
     def test_blame_by_metric(self):
-        top = {"cpu": Proc("c.exe", 1, 9, 0), "gpu": Proc("g.exe", 1, 0, 0, 9), "ram": Proc("r.exe", 1, 0, 9)}
+        top = {"cpu": Proc("c.exe", 1, 9, 0), "gpu": Proc("g.exe", 1, 0, 0, 9), "ram": Proc("r.exe", 1, 0, 9),
+               "commit": Proc("p.exe", 1, 0, 0, 0, 9)}
         state = {"metrics": {name: {"value": 99, "pause": 90} for name in history.PEAK_METRICS}}
         for _ in range(3):
             self.history.observe(Sample(t=0, top=top), state)
             self.now += 1
         self.assertEqual({p["metric"]: p["program"] for p in self.history.peaks()},
                          {"cpu": "c.exe", "cpu_temp": "c.exe", "gpu": "g.exe", "gpu_temp": "g.exe",
-                          "vram": "g.exe", "ram": "r.exe"})
+                          "vram": "g.exe", "ram": "r.exe", "commit": "p.exe"})
 
     def test_close_peaks_merge_and_far_ones_do_not(self):
         self.see(3)

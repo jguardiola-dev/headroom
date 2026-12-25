@@ -45,7 +45,7 @@ METER_TIPS = {
 WATTS_TIP = "It draws {watts}. With its power limited it may be busy all the time and still draw little. Watts hold nothing."
 FULL = 95  # From here on nothing is really free, and what counts is how much waits.
 ROOM_TIP = "Now: {room}. Full is making the most of it, but with more than {threads} threads waiting each goes at less than half speed."
-OPTION_LABELS = {"gpu": "GPU", "cpu_temp": "CPU heat", "gpu_temp": "GPU heat", "vram": "GPU mem."}
+OPTION_LABELS = {"gpu": "GPU", "cpu_temp": "CPU heat", "gpu_temp": "GPU heat", "vram": "GPU mem.", "commit": "Committed"}
 UNITS = {key: unit for key, _, unit in METERS}
 PEAK_NAMES = {key: label for key, label, _ in METERS}
 NO_HEAT = "No reading, so heat does not hold anything. Open Core Temp, or LibreHardwareMonitor with its web server on."
@@ -471,8 +471,9 @@ class Views:
 
     # -- everything about what is going on --------------------------------
 
-    def memory(self, proc):
-        return f"{proc.ram_mb / 1024:.1f} GB" if proc.ram_mb >= 1000 else f"{proc.ram_mb:.0f} MB"
+    def memory(self, proc, kind="ram_mb"):
+        amount = getattr(proc, kind)
+        return f"{amount / 1024:.1f} GB" if amount >= 1000 else f"{amount:.0f} MB"
 
     def draw_details(self, state):
         """What the top of the strip and its alerts say, whole."""
@@ -498,11 +499,14 @@ class Views:
         y += 10
         told = state["notes"] + [note for one in state["gave_up"] for note in one["notes"]]
         sample = self.latest()
-        if sample and MEMORY & {params.get("metric") for _, params in told}:
+        short = MEMORY & {params.get("metric") for _, params in told}
+        if sample and short:
             y = s.text(PAD, y, self.say("Uses the most memory"), weight="bold") + 3
+            # What a program was promised can be far more than what it has in memory.
+            kind = "ram_mb" if "ram" in short else "commit_mb"
             procs = {proc.name: proc for proc in [*sample.procs, sample.top.get("ram")] if proc}
-            for proc in sorted(procs.values(), key=lambda proc: -proc.ram_mb)[:4]:
-                s.text(right, y, self.memory(proc), anchor="ne")
+            for proc in sorted(procs.values(), key=lambda proc: -proc.ram_mb)[:4] if kind == "ram_mb" else sample.promised:
+                s.text(right, y, self.memory(proc, kind), anchor="ne")
                 y = s.text(PAD, y, s.clip(self.program(proc.name), 12, wide - 64)) + 1
             y += 10
         if waiting:
@@ -688,7 +692,7 @@ class Views:
     def draw_limits(self, y):
         s, right, settings = self.sheet, WIDTH - PAD, self.settings
         middle = right - 76
-        s.tip(PAD, y, right, y + 20, self.say("Holding starts at the first value and ends when every reading is below the second."))
+        s.tip(PAD, y, right, y + 20, self.say("Holding starts at the first value and ends when what got there is below the second."))
         s.text(middle, y + 1, self.say("Hold at"), size=11, color=INK_2, anchor="ne")
         s.text(right, y + 1, self.say("Release at"), size=11, color=INK_2, anchor="ne")
         y += 26

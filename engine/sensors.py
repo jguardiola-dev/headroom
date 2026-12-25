@@ -5,9 +5,11 @@ import http.client
 import json
 import os
 import re
+import shutil
 import struct
 import threading
 import time
+import winreg
 from collections import deque
 from ctypes import wintypes
 from dataclasses import dataclass, field, fields, replace
@@ -17,6 +19,7 @@ from family import AGENT, Family
 GB = 1024 ** 3
 MB = 1024 ** 2
 TOP_PROCS = 6
+TOP_PROMISED = 4
 IGNORED_PROCS = {"Idle", "System", "Memory Compression"}
 # Shorter CPU windows give wild percentages.
 MIN_CPU_WINDOW_S = 0.2
@@ -53,6 +56,11 @@ LHM_MAX_AGE_S = 6.0
 NVML_RETRY_S = 30.0
 NVML_REOPEN_S = 5.0
 
+PAGING_KEY = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
+_PAGE_FILE = re.compile(r"(.*?)(?:\s+(\d+)\s+(\d+))?$", re.DOTALL)
+PAGE_FILES_POLL_S = 60.0
+DISK_SPARE = 10 * GB  # What page files are not counted on to take of a disk.
+
 
 @dataclass
 class Proc:
@@ -61,10 +69,11 @@ class Proc:
     cpu: float
     ram_mb: float
     gpu: float = 0.0
+    commit_mb: float = 0.0
 
 
 def _no_top():
-    return {"cpu": None, "gpu": None, "ram": None}
+    return {"cpu": None, "gpu": None, "ram": None, "commit": None}
 
 
 @dataclass
@@ -78,10 +87,11 @@ class Sample:
     gpu_temp: float | None = None
     vram: float | None = None
     ram: float | None = None
-    commit: float | None = None
+    commit: float | None = None  # Of the most that Windows can come to promise.
     # What the programs that agents started hold, in the same units as `ram` and `commit`.
     work_ram: float | None = None
     work_commit: float | None = None
+    work_promised: float | None = None  # As work_commit, but in the units of `ram`.
     ram_used_gb: float | None = None
     ram_total_gb: float | None = None
     vram_used_gb: float | None = None
@@ -89,8 +99,9 @@ class Sample:
     gpu_watts: float | None = None
     gpu_watts_limit: float | None = None  # What it is allowed now, which other programs may change at any time.
     procs: list = field(default_factory=list)
-    # The single biggest group of all for "cpu", "gpu" and "ram", or None.
+    # The single biggest group of all for "cpu", "gpu", "ram" and "commit", or None.
     top: dict = field(default_factory=_no_top)
+    promised: list = field(default_factory=list)  # The groups with the most committed memory.
 
 
 class _MemoryStatus(ctypes.Structure):
@@ -172,11 +183,49 @@ class _Nvml:
 def biggest(procs):
     """Sample.top for these groups. Nobody is named for using nothing."""
     top = _no_top()
-    for kind, amount in (("cpu", "cpu"), ("gpu", "gpu"), ("ram", "ram_mb")):
+    for kind, amount in (("cpu", "cpu"), ("gpu", "gpu"), ("ram", "ram_mb"), ("commit", "commit_mb")):
         leader = max(procs, key=lambda p: getattr(p, amount), default=None)
         if leader is not None and getattr(leader, amount) > 0:
             top[kind] = leader
     return top
+
+
+def most_promised(procs):
+    return sorted(procs, key=lambda proc: -proc.commit_mb)[:TOP_PROMISED]
+
+
+def most_commit(entries, ram, now, usage=shutil.disk_usage, size=lambda path: os.stat(path).st_size):
+    """What Windows can promise once its page files have grown all they can, in bytes; `now` is what it can already.
+
+    entries: the PagingFiles value: path, smallest and largest size in MB. With no sizes, or both 0,
+    Windows manages it: it makes it grow, when 90 % is promised, up to three times the RAM or an eighth of the disk.
+    """
+    top, growth, left = ram, {}, {}
+    for entry in entries:
+        path, _, largest = _PAGE_FILE.match(entry.strip()).groups()
+        if path[:1] == "?":  # Windows picks the disk: its own, unless told otherwise.
+            path = os.environ.get("SystemDrive", "C:") + path[2:]
+        drive = path[:2].upper()
+        if not drive:
+            continue
+        try:
+            disk = usage(drive + "\\")
+        except OSError:
+            continue  # A disk that is gone adds nothing.
+        most = int(largest or 0) * MB or min(max(3 * ram, 4 * GB), disk.total // 8)
+        try:
+            has = size(path)
+        except OSError:
+            has = 0
+        top += most
+        growth[drive] = growth.get(drive, 0) + max(0, most - has)
+        left[drive] = max(0, disk.free - DISK_SPARE)
+    return max(now, min(top, now + sum(min(growth[drive], left[drive]) for drive in growth)))
+
+
+def read_page_files():
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, PAGING_KEY) as key:
+        return winreg.QueryValueEx(key, "PagingFiles")[0]
 
 
 def gpu_by_pid(readings):
@@ -425,6 +474,8 @@ class Sensors:
 
         self._cpu_base = self._system_times()
         self._commit_limit = None
+        self._most_commit, self._most_commit_at = 0, None
+        self._promised = []
         self._proc_times = {}
         self._proc_total = None
         self._read_procs(self._cpu_base, None)
@@ -439,7 +490,8 @@ class Sensors:
         total_ram = self._read_memory(sample)
         self._read_gpu(sample)
         sample.procs, sample.top = self._read_procs(times, total_ram)
-        sample.work_ram, sample.work_commit = self._work
+        sample.work_ram, sample.work_commit, sample.work_promised = self._work
+        sample.promised = self._promised
         sample.cpu_threads = self._ncpu
         if self._waiting:
             sample.cpu_waiting = sum(self._waiting) / len(self._waiting)
@@ -503,9 +555,17 @@ class Sensors:
         sample.ram = 100.0 * used / status.total_phys
         sample.ram_used_gb = used / GB
         sample.ram_total_gb = status.total_phys / GB
-        self._commit_limit = status.total_page
         if status.total_page:
-            sample.commit = 100.0 * (1 - status.avail_page / status.total_page)
+            t = time.monotonic()
+            if self._most_commit_at is None or t - self._most_commit_at >= PAGE_FILES_POLL_S:
+                self._most_commit_at = t
+                try:
+                    self._most_commit = most_commit(read_page_files(), status.total_phys, status.total_page)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    self._most_commit = 0
+            # It only makes them grow at 90 % of what it can promise now: a share of that would not tell of running out.
+            self._commit_limit = max(status.total_page, self._most_commit)
+            sample.commit = 100.0 * (status.total_page - status.avail_page) / self._commit_limit
         return status.total_phys
 
     # -- GPU
@@ -597,7 +657,7 @@ class Sensors:
 
     def _read_procs(self, times, total_ram):
         """(the heaviest groups, Sample.top)."""
-        self._work = None, None
+        self._work, self._promised = (None, None, None), []
         if self._query is None:
             return [], _no_top()
         total = None
@@ -618,12 +678,13 @@ class Sensors:
         work = self.family.agent_work()
         if total_ram and self._commit_limit:
             held = [(row[3], row[6]) for row in processes if row[0] in work]
+            promised = 100.0 * sum(committed for _, committed in held)
             self._work = (100.0 * sum(private for private, _ in held) / total_ram,
-                          100.0 * sum(committed for _, committed in held) / self._commit_limit)
+                          promised / self._commit_limit, promised / total_ram)
         gpu = self._engines.read() if self._engines is not None else {}
         groups = {}
         seen = {}
-        for pid, created, cpu_time, private, name, _, _ in processes:
+        for pid, created, cpu_time, private, name, _, committed in processes:
             key = (pid, created)
             seen[key] = cpu_time
             if name in IGNORED_PROCS:
@@ -639,6 +700,7 @@ class Sensors:
             group.count += 1
             group.cpu += percent
             group.ram_mb += private / MB
+            group.commit_mb += committed / MB
             group.gpu = min(100.0, group.gpu + gpu.get(pid, 0.0))
         if advance and times is not None:
             self._proc_times = seen
@@ -649,6 +711,7 @@ class Sensors:
             return max(proc.cpu / 100, proc.gpu / 100, proc.ram_mb / total_mb if total_mb else 0.0)
 
         heaviest = sorted(groups.values(), key=weight, reverse=True)[:TOP_PROCS]
+        self._promised = most_promised(groups.values())
         return heaviest, biggest(groups.values())
 
 
@@ -676,11 +739,11 @@ class SimulatedSensors:
             return value if valid else None
 
         values = {f.name: number(data.get(f.name))
-                  for f in fields(Sample) if f.name not in ("t", "procs", "top")}
+                  for f in fields(Sample) if f.name not in ("t", "procs", "top", "promised")}
         procs = [Proc(str(p["name"]), int(p.get("count", 1)),
-                      float(p.get("cpu", 0)), float(p.get("ram_mb", 0)), float(p.get("gpu", 0)))
+                      float(p.get("cpu", 0)), float(p.get("ram_mb", 0)), float(p.get("gpu", 0)), float(p.get("commit_mb", 0)))
                  for p in data.get("procs") or []]
-        return Sample(t=time.monotonic(), procs=procs, top=biggest(procs), **values)
+        return Sample(t=time.monotonic(), procs=procs, top=biggest(procs), promised=most_promised(procs), **values)
 
     def close(self):
         pass

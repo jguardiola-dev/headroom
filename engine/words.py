@@ -9,7 +9,7 @@ ES = {
     # Names
     "CPU temp": "CPU", "GPU temp": "GPU", "RAM": "memoria", "Commit": "memoria comprometida", "VRAM": "memoria de la GPU",
     "CPU temperature": "Temperatura de la CPU", "GPU temperature": "Temperatura de la GPU", "GPU memory": "Memoria de la GPU", "GPU usage": "Ocupación de la GPU",
-    "Memory": "Memoria", "Committed memory": "Memoria comprometida", "CPU heat": "Calor CPU", "GPU heat": "Calor GPU",
+    "Memory": "Memoria", "Committed memory": "Memoria comprometida", "Committed": "Mem. comprom.", "CPU heat": "Calor CPU", "GPU heat": "Calor GPU",
     "GPU mem.": "Mem. GPU", "Mem.": "Mem.", "{name} (agents)": "{name} (agentes)",
     # State
     "New work can start": "El trabajo nuevo puede empezar", "Heavy jobs are waiting": "Trabajos pesados en espera",
@@ -125,8 +125,8 @@ ES = {
     "How long a job waits with nothing running before it tells you.":
         "Cuánto espera un trabajo, sin otro en marcha que vaya a dejar sitio, antes de avisarte.",
     "A chime when a job waits too long or something gets hot. Never in a game.": "Un sonido si un trabajo espera demasiado o algo se calienta. Nunca en un juego.",
-    "Holding starts at the first value and ends when every reading is below the second.":
-        "Empieza a retener en el primer valor y suelta cuando todas las lecturas bajan del segundo.",
+    "Holding starts at the first value and ends when what got there is below the second.":
+        "Empieza a retener en el primer valor y suelta cuando lo que llegó a él baja del segundo.",
     "Slow: half of its threads while the CPU is full or hot. Game: give way to it when it is in front.":
         "Frenar: la mitad de sus hilos cuando la CPU está llena o caliente. Juego: cederle el paso cuando esté delante.",
     "Holds this agent's commands too, by adding a hook to its settings. Turning it off removes it.":
