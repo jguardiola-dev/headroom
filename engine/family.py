@@ -1,7 +1,7 @@
 """Tells which processes belong together: what agents started, and browsers that a tool opened.
 
 Command lines and environments hold private things: they are read here, turned
-into a yes or no, and dropped.
+into a yes or no, or into the id of the Claude Code session, and the rest is dropped.
 """
 import ctypes
 import itertools
@@ -97,13 +97,13 @@ def is_git_bash(pid):
         kernel32.CloseHandle(handle)
 
 
-def has_sign(pid):
-    """Whether an agent's sign is in its environment."""
+def read_environment(pid):
+    """Its "NAME=value" entries, or [] when Windows will not tell."""
     kernel32, query = _kernel(), ctypes.WinDLL("ntdll").NtQueryInformationProcess
     query.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.c_void_p]
     handle = kernel32.OpenProcess(PROCESS_QUERY | PROCESS_READ, False, pid)
     if not handle:
-        return False
+        return []
 
     def read(address, size):
         buffer = ctypes.create_string_buffer(size)
@@ -115,17 +115,30 @@ def has_sign(pid):
     try:
         basic = BASIC()
         if query(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic), None) != 0 or not basic.block:
-            return False
+            return []
         parameters = number(basic.block + _PARAMETERS)
         if not parameters:
-            return False
+            return []
         address, size = number(parameters + _ENVIRONMENT), number(parameters + _ENVIRONMENT_SIZE)
         if not address or not 0 < size <= MAX_ENVIRONMENT:
-            return False
-        text = read(address, size).decode("utf-16-le", "replace")
-        return any(entry.partition("=")[0] in SIGNS for entry in text.split("\0"))
+            return []
+        return read(address, size).decode("utf-16-le", "replace").split("\0")
     finally:
         kernel32.CloseHandle(handle)
+
+
+def has_sign(pid):
+    """Whether an agent's sign is in its environment."""
+    return any(entry.partition("=")[0] in SIGNS for entry in read_environment(pid))
+
+
+def read_session(pid):
+    """The id of the Claude Code session it was started from, or ""."""
+    for entry in read_environment(pid):
+        name, _, value = entry.partition("=")
+        if name == "CLAUDE_CODE_SESSION_ID":
+            return value
+    return ""
 
 
 def _arguments(line):
@@ -158,8 +171,10 @@ class Family:
     anti-cheat.
     """
 
-    def __init__(self, command_line=read_command_line, is_git_bash=is_git_bash, has_sign=has_sign):
+    def __init__(self, command_line=read_command_line, is_git_bash=is_git_bash, has_sign=has_sign, read_session=read_session):
         self.command_line, self.is_git_bash, self.has_sign = command_line, is_git_bash, has_sign
+        self.read_session = read_session
+        self._sessions = {}  # key -> the session it came from
         self._adrift = {}   # key without a parent -> whether it comes with Git Bash
         self._signed = {}   # key below one of those -> whether an agent's sign is on it
         self._exes = {}     # key -> lowercase exe
@@ -217,6 +232,15 @@ class Family:
     def agent_work(self):
         return set(self._work)
 
+    def session_of(self, pid):
+        """The session that started this work of an agent, or "". Only for the thread that calls update()."""
+        key = self._last.get(pid)
+        if key is None or pid not in self._work:
+            return ""
+        if key not in self._sessions:
+            self._sessions[key] = self.read_session(pid)
+        return self._sessions[key]
+
     def spared(self, game, shown):
         """The work of agents that is to keep its priority: a game with all it started and what
         started it, and programs with a window of their own.
@@ -244,7 +268,7 @@ class Family:
             while key is not None and key not in keep:
                 keep.add(key)
                 key = self._parents.get(key)
-        for table in (self._exes, self._parents, self._marks, self._adrift, self._signed):
+        for table in (self._exes, self._parents, self._marks, self._adrift, self._signed, self._sessions):
             for key in [k for k in table if k not in keep]:
                 del table[key]
 

@@ -82,6 +82,26 @@ class RealSensorsTest(unittest.TestCase):
         self.assertAlmostEqual(grown / sensors.MB, 200, delta=30)
         self.assertLess((after.work_ram - sample.work_ram) * after.ram_total_gb * 10.24, 100)
 
+    def test_the_big_programs_of_the_agents_are_listed(self):
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.VirtualAlloc.restype = ctypes.c_void_p
+        kernel32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+        family = self.sensors.family
+        work, family.agent_work = family.agent_work, lambda: {os.getpid()}
+        self.addCleanup(setattr, family, "agent_work", work)
+        # Promised and never touched: it fills no memory.
+        block = kernel32.VirtualAlloc(None, ctypes.c_size_t(250 * sensors.MB), 0x3000, 4)
+        self.assertTrue(block)
+        self.addCleanup(kernel32.VirtualFree, block, 0, 0x8000)
+        [(pid, name, private, committed)] = self.sensors.read().work
+        self.assertEqual((pid, name.lower()), (os.getpid(), os.path.basename(sys.executable).lower()))
+        self.assertGreaterEqual(committed, 250 * sensors.MB)
+        self.assertLess(private, committed)
+        floor = sensors.WORK_MB
+        self.addCleanup(setattr, sensors, "WORK_MB", floor)
+        sensors.WORK_MB = 1 << 20
+        self.assertEqual(self.sensors.read().work, [])
+
     def test_family_sees_every_process(self):
         self.sensors.read()
         own = os.path.basename(sys.executable).lower()

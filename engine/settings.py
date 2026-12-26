@@ -17,7 +17,7 @@ NAME_LISTS = ("auto_limit", "games", "not_games")  # lowercase exe names
 RANGES = {"sample_s": (0.5, 5), "settle_s": (1, 120), "trickle_s": (5, 600), "resume_hold_s": (1, 300), "max_heavy": (1, 8),
           "lease_idle_s": (60, 900), "blind_hold_s": (10, 600), "metric_grace_s": (5, 300), "ticket_idle_s": (30, 120),
           "stale_s": (6, 60), "away_after_s": (60, 86400), "game_linger_s": (10, 3600), "alert_wait_s": (10, 420),
-          "alert_heat_s": (10, 3600)}
+          "alert_heat_s": (10, 3600), "tell_share": (1, 90)}
 OPPOSITES = {"games": "not_games", "not_games": "games"}
 
 

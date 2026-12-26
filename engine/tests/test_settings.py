@@ -31,6 +31,14 @@ class SettingsTest(unittest.TestCase):
                                      "language", "games", "not_games")],
             [True, True, 600, 300, "auto", [], []])
 
+    def test_telling_who_fills_the_memory(self):
+        config = Settings(self.runtime).config
+        self.assertEqual((config["tell_agents"], config["tell_share"]), (True, 25))
+        for given, taken in ((50, 50), (0.5, 1), (200, 90)):
+            self.write({"tell_agents": False, "tell_share": given})
+            config = Settings(self.runtime).config
+            self.assertEqual((config["tell_agents"], config["tell_share"]), (False, taken))
+
     def test_a_program_is_a_game_or_is_not(self):
         settings = Settings(self.runtime)
         settings.switch_name("not_games", "Foo.exe", True)

@@ -49,6 +49,18 @@ in sight.
 It does not hold programs you start yourself, and it never pauses or closes
 anything that is already running.
 
+It does tell. When memory stays short for 10 seconds and the programs that one Claude
+Code session started hold a quarter of it or more (`tell_share` in the settings), that
+agent is told how much, so that it can stop them, make them use less, or tell you why
+they need it. An idle agent is woken for it. One whose command Headroom is holding is
+told at once, in place of running it. One that is running a command is told when it ends,
+so not in time if that command is what fills the memory.
+
+It is told once, and again only if it comes to hold half as much again, or half an hour
+later if memory recovered in between. Only Claude Code sessions opened with this version
+or a later one can be told. Clicking the top of the panel shows who was told and who
+could not be.
+
 Click the top of the panel, or an alert, to see it all: why work waits, each command
 that waits or did not run and, when memory is short, what uses the most.
 
@@ -125,8 +137,8 @@ Rest the pointer on it to know why work waits, without opening anything.
   maximum of heat. The strip says what can
   be done. Work that waits for a while is not told, nor is any while you play.
 - **⚙** opens the options: starting with Windows, starting minimized, staying always
-  visible, working in the background, games, being away, the sound, when to tell you, heavy jobs at once, the
-  language, and where holding starts and ends.
+  visible, working in the background, warning agents that fill the memory, games, being away, the sound,
+  when to tell you, heavy jobs at once, the language, and where holding starts and ends.
 - **− +** beside a reading move its limit. The ones for heat stop at a safe maximum.
 - Click a program to keep it to half of the processor's threads, again for a
   quarter, and again to lift it. All limits are lifted when the panel closes, or
@@ -217,7 +229,10 @@ descriptions of its commands, never the commands. None of it is written to disk.
 To name a session and say what it is doing, the end of Claude Code's own record of it
 is read, only while the panel is open. To know what an agent started, the command line
 of browsers and Node is looked at, and, for programs run from Git Bash, whether an
-agent's mark is in their environment. Only the answer is kept, in memory.
+agent's mark is in their environment. Only the answer is kept, in memory. While memory
+is short, the id of the Claude Code session is also read from the environment of the
+agents' programs that hold 20 MB or more, to know which session to tell; nothing else
+of it is kept, and it is not written to disk.
 
 In `~/.headroom` it writes your settings, what must be undone if it is forced to
 close, and the peaks of the last day, with the name of the program or game of each.

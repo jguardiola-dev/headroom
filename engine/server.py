@@ -17,6 +17,7 @@ MAX_LABEL = 160
 MAX_COMMAND = 400
 MAX_AGENT = 40
 MAX_PATH = 1000
+MAX_SESSIONS = 20
 MAX_WAIT_S = 25.0
 RECHECK_S = 0.2
 
@@ -219,6 +220,15 @@ class _Handler(BaseHTTPRequestHandler):
             with server.lock:
                 governor.prefer(session, body["on"])
             self._send(200, {"ok": True})
+        elif self.path == "/note":  # These two are about the memory, not the queue: no lock of the governor.
+            sessions = body.get("sessions")
+            if not isinstance(sessions, list) or not all(isinstance(one, str) for one in sessions):
+                raise _Reject(400)
+            note = server.take_note([one[:MAX_LABEL] for one in sessions[:MAX_SESSIONS]], body.get("pending") is True)
+            self._send(200, note or {"note": None})
+        elif self.path == "/told":
+            server.confirm_note(_text(body, "session", None)[:MAX_LABEL])
+            self._send(200, {"ok": True})
         elif self.path == "/quit":
             self._send(200, {"ok": True})
             server.on_quit()
@@ -273,13 +283,15 @@ class HeadroomServer(ThreadingHTTPServer):
     request_queue_size = 128  # Many sessions may ask at once.
 
     def __init__(self, governor, lock: threading.RLock, token: str, on_quit=lambda: None,
-                 on_show=lambda: None, say=lambda key, **params: key.format(**params), on_session=lambda session, transcript, folder: None):
+                 on_show=lambda: None, say=lambda key, **params: key.format(**params), on_session=lambda session, transcript, folder: None,
+                 take_note=lambda sessions, is_pending: None, confirm_note=lambda session: None):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.governor = governor
         self.lock = lock
         self.token = token.encode("utf-8")
         self.on_quit, self.on_show = on_quit, on_show
         self.on_session = on_session
+        self.take_note, self.confirm_note = take_note, confirm_note
         self.say = say  # puts what the user reads in their language
         self.sessions = set()  # those already told to on_session
         self.port = self.server_address[1]

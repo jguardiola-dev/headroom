@@ -102,14 +102,17 @@ def put(window, hwnd, left, top, right, bottom, is_behind=False):
 
 class Panel(Views):
     def __init__(self, governor, lock, latest, clock, settings, limiter, alerts, dock=True, startup=None,
-                 auto_limit=None, history=None, agents=None, title_of=lambda session: "", was_game=lambda name: False, game_pid=lambda: None, templates=None, make_tray=None, activity=None):
+                 auto_limit=None, history=None, agents=None, title_of=lambda session: "", was_game=lambda name: False, game_pid=lambda: None, templates=None, make_tray=None, activity=None,
+                 told=lambda: [], deaf=lambda: []):
         """latest() -> last Sample or None; clock() -> the governor's time; title_of(session) -> its name;
-        make_tray(menu) -> the icon by the clock; activity -> what each agent is doing; was_game(exe name) -> whether it was taken for a game by itself."""
+        make_tray(menu) -> the icon by the clock; activity -> what each agent is doing; was_game(exe name) -> whether it was taken for a game by itself;
+        told() and deaf() -> the sessions told that they fill the memory, and those that could not be."""
         self.governor, self.lock, self.latest, self.clock = governor, lock, latest, clock
         self.settings, self.limiter, self.alerts = settings, limiter, alerts
         self.dock, self.startup, self.auto_limit = dock, startup, auto_limit
         self.history, self.agents, self.title_of, self.was_game = history, agents, title_of, was_game
         self.activity = activity
+        self.told, self.deaf = told, deaf
         self.words, self.templates = Words(settings.config), templates or REASONS
         self.page, self.tab = None, TABS[0]  # None shows the readings
         self.scroll = 0  # of the page that tells it all

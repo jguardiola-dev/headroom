@@ -1,5 +1,6 @@
 import ctypes
 import os
+import subprocess
 import sys
 import unittest
 from ctypes import wintypes
@@ -15,7 +16,12 @@ class FakeProcesses:
     def __init__(self):
         self.rows, self.lines, self.asked = {}, {}, []
         self.git_bash, self.signed, self.looked = set(), set(), []
-        self.family = family.Family(self.command_line, self.git_bash.__contains__, self.has_sign)
+        self.sessions, self.asked_sessions = {}, []
+        self.family = family.Family(self.command_line, self.git_bash.__contains__, self.has_sign, self.read_session)
+
+    def read_session(self, pid):
+        self.asked_sessions.append(pid)
+        return self.sessions.get(pid, "")
 
     def has_sign(self, pid):
         self.looked.append(pid)
@@ -194,6 +200,54 @@ class FamilyTest(unittest.TestCase):
         self.pc.update()
         self.pc.update()
         self.assertEqual(sorted(self.pc.asked), [2, 4])
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        self.pc = FakeProcesses()
+        self.pc.add(3, "claude.exe")
+        self.pc.add(4, "python.exe", 3)
+        self.pc.add(5, "node.exe", 3)
+        self.pc.add(9, "game.exe")
+        self.pc.sessions = {3: "own", 4: "a", 9: "game"}
+        self.pc.update()
+
+    def test_only_of_what_agents_started_and_only_asked_once(self):
+        for _ in range(2):
+            self.assertEqual([self.pc.family.session_of(pid) for pid in (3, 4, 5, 9, 77)], ["", "a", "", "", ""])
+        self.assertEqual(self.pc.asked_sessions, [4, 5])
+
+    def test_forgotten_with_the_process(self):
+        self.pc.family.session_of(4)
+        self.pc.update(4)
+        self.assertEqual(self.pc.family.session_of(4), "")
+        self.pc.add(4, "python.exe", 3, created=50)  # Windows gave its id to another.
+        self.pc.sessions[4] = "b"
+        self.pc.update()
+        self.assertEqual(self.pc.family.session_of(4), "b")
+        self.assertEqual(len(self.pc.family._sessions), 1)
+
+
+class RealEnvironmentTest(unittest.TestCase):
+    def child(self, **more):
+        # Made up: the run of the tests has a real one of its own.
+        env = {name: value for name, value in os.environ.items()
+               if name.upper() not in ("CLAUDE_CODE_SESSION_ID", *family.SIGNS)}
+        child = subprocess.Popen([sys.executable, "-c", "print(flush=True); input()"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, env={**env, **more}, creationflags=subprocess.CREATE_NO_WINDOW)
+        self.addCleanup(child.communicate)
+        self.addCleanup(child.kill)
+        child.stdout.readline()
+        return child.pid
+
+    def test_the_session_and_the_sign_of_a_child(self):
+        pid = self.child(CLAUDE_CODE_SESSION_ID="made-up-id", CLAUDECODE="1")
+        self.assertEqual(family.read_session(pid), "made-up-id")
+        self.assertTrue(family.has_sign(pid))
+        other = self.child()
+        self.assertEqual(family.read_session(other), "")
+        self.assertFalse(family.has_sign(other))
+        self.assertEqual((family.read_session(0), family.read_environment(0)), ("", []))
 
 
 class RealCommandLineTest(unittest.TestCase):

@@ -134,6 +134,7 @@ def run(args, runtime):
     from family import Family
     from governor import Governor
     from history import History
+    from hogs import Hogs
     from limiter import Limiter
     from panel import Panel, make_dpi_aware
     from presence import Presence
@@ -160,6 +161,7 @@ def run(args, runtime):
                       group_of=family.group_of if family else None)
     courtesy = Courtesy(save=lambda state: settings.remember("yielding", state), saved=settings.state.get("yielding"))
     presence, history = Presence(config), History(runtime / "history.json")
+    hogs = Hogs(config, family.session_of) if family else None
     alerts = Alerts(config, lambda name: limiter.can_limit(name) and limiter.share(name) is None)
     auto_limit = AutoLimit(config, limiter)
     endpoint = runtime / "endpoint.json"
@@ -242,6 +244,7 @@ def run(args, runtime):
         nonlocal readings
         while not stopping.is_set():
             started = time.monotonic()
+            fresh = None
             try:
                 sample = sensors.read()
                 game, away = presence.update(time.monotonic())
@@ -251,12 +254,18 @@ def run(args, runtime):
                     governor.observe(sample)
                     governor.tick(time.monotonic())
                     state = governor.snapshot(time.monotonic())
+                fresh = sample, state
                 latest[0] = sample
                 history.observe(sample, state)
                 auto_limit.update(state, time.monotonic())
                 limiter.apply()
             except Exception:
                 # The governor reports itself blind once readings go stale.
+                log_error(runtime)
+            try:  # Apart: telling who fills the memory may not stop anything else.
+                if hogs and fresh:
+                    hogs.update(*fresh, family.spared(presence.open_pid, ()), time.monotonic())
+            except Exception:
                 log_error(runtime)
             try:  # Apart: nothing above may leave the agents slowed after a game.
                 game = presence.game_pid
@@ -302,11 +311,14 @@ def run(args, runtime):
     panel = Panel(governor, lock, lambda: latest[0], time.monotonic, settings, limiter, alerts, dock=not args.float,
                   startup=startup, auto_limit=auto_limit, was_game=lambda name: name in presence.seen,
                   game_pid=lambda: presence.game_pid, history=history, agents=agents, make_tray=Tray,
-                  title_of=lambda session: title_of(session, sessions, titles, activity), activity=activity)
+                  title_of=lambda session: title_of(session, sessions, titles, activity), activity=activity,
+                  told=lambda: hogs.told if hogs else [], deaf=lambda: hogs.deaf if hogs else [])
     panel.root.report_callback_exception = lambda *_: log_error(runtime)
     token = secrets.token_urlsafe(32)
     server = HeadroomServer(governor, lock, token, on_quit=close_for_good, on_show=panel.show_event.set, say=panel.words,
-                            on_session=lambda session, transcript, folder: sessions.update({session: (transcript, folder)}))
+                            on_session=lambda session, transcript, folder: sessions.update({session: (transcript, folder)}),
+                            take_note=lambda ids, is_pending: hogs.take(ids, time.monotonic(), is_pending) if hogs else None,
+                            confirm_note=lambda session: hogs.confirm(session, time.monotonic()) if hogs else None)
     server.start()
     sampler = threading.Thread(target=sample_forever, daemon=True)
     if activity:

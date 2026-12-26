@@ -50,6 +50,61 @@ class CloseTest(unittest.TestCase):
         self.assertTrue((runtime / "history.json").exists())
 
 
+class HogsTest(unittest.TestCase):
+    def test_the_readings_reach_the_note_and_the_panel(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        runtime = Path(folder.name)
+        seen, got = [], []
+        made = mock.Mock(side_effect=lambda *args: made.hogs)
+        made.hogs.told, made.hogs.deaf = ["told"], ["deaf"]
+
+        def update(sample, state, spared, t):
+            seen.append((sample, state, spared))
+            raise OSError("broken")
+
+        made.hogs.update.side_effect = update
+        made.hogs.take.return_value = {"session": "a", "note": "n"}
+        reading = sensors.Sample(t=time.monotonic(), ram=20)
+
+        class Sensing:
+            def __init__(self, family):
+                pass
+
+            def read(self):
+                reading.t = time.monotonic()
+                return reading
+
+            def close(self):
+                pass
+
+        with mock.patch.object(panel, "Panel") as fake, mock.patch("hogs.Hogs", made), \
+                mock.patch.object(sensors, "Sensors", Sensing), mock.patch("activity.Activity"), \
+                mock.patch("presence.Presence.open_pid", 77), \
+                mock.patch("family.Family.spared", lambda self, game, shown: {game, *shown}), \
+                mock.patch("courtesy.Courtesy"), mock.patch("limiter.Limiter"):
+            def run():
+                deadline = time.monotonic() + 5
+                while len(seen) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                main.call(runtime, "/note", b'{"sessions": ["a"], "pending": true}')
+                got.append((main.call(runtime, "/note", b'{"sessions": ["a"]}')[0],
+                            main.call(runtime, "/told", b'{"session": "a"}')[0]))
+                wired = fake.call_args.kwargs
+                got.append((wired["told"](), wired["deaf"]()))
+
+            fake.return_value.run = run
+            main.run(argparse.Namespace(sim=None, float=True, again=False), runtime)
+        self.assertEqual(made.call_count, 1)
+        self.assertIs(seen[0][0], reading)
+        self.assertIn("metrics", seen[0][1])
+        self.assertEqual(seen[0][2], {77})
+        self.assertGreater(len(seen), 1)  # It broke, and the readings went on.
+        self.assertEqual([(call.args[0], call.args[2]) for call in made.hogs.take.call_args_list], [(["a"], True), (["a"], False)])
+        self.assertEqual(made.hogs.confirm.call_args.args[0], "a")
+        self.assertEqual(got, [({"session": "a", "note": "n"}, {"ok": True}), (["told"], ["deaf"])])
+
+
 class TitleTest(unittest.TestCase):
     def test_a_session_is_named_even_if_it_did_not_say_where_its_transcript_is(self):
         with tempfile.TemporaryDirectory() as folder:

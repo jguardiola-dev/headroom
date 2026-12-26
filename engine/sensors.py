@@ -20,6 +20,7 @@ GB = 1024 ** 3
 MB = 1024 ** 2
 TOP_PROCS = 6
 TOP_PROMISED = 4
+WORK_MB = 20  # Many small ones fill the memory too, but below this they are not worth looking into.
 IGNORED_PROCS = {"Idle", "System", "Memory Compression"}
 # Shorter CPU windows give wild percentages.
 MIN_CPU_WINDOW_S = 0.2
@@ -92,6 +93,8 @@ class Sample:
     work_ram: float | None = None
     work_commit: float | None = None
     work_promised: float | None = None  # As work_commit, but in the units of `ram`.
+    # [(pid, name, private bytes, committed bytes)] of the agents' programs of WORK_MB or more.
+    work: list = field(default_factory=list)
     ram_used_gb: float | None = None
     ram_total_gb: float | None = None
     vram_used_gb: float | None = None
@@ -492,6 +495,7 @@ class Sensors:
         sample.procs, sample.top = self._read_procs(times, total_ram)
         sample.work_ram, sample.work_commit, sample.work_promised = self._work
         sample.promised = self._promised
+        sample.work = self._big
         sample.cpu_threads = self._ncpu
         if self._waiting:
             sample.cpu_waiting = sum(self._waiting) / len(self._waiting)
@@ -657,7 +661,7 @@ class Sensors:
 
     def _read_procs(self, times, total_ram):
         """(the heaviest groups, Sample.top)."""
-        self._work, self._promised = (None, None, None), []
+        self._work, self._promised, self._big = (None, None, None), [], []
         if self._query is None:
             return [], _no_top()
         total = None
@@ -676,6 +680,8 @@ class Sensors:
         self.family.update([(pid, parent, created, name)
                             for pid, created, _, _, name, parent, _ in processes])
         work = self.family.agent_work()
+        self._big = [(row[0], row[4], row[3], row[6]) for row in processes
+                     if row[0] in work and max(row[3], row[6]) >= WORK_MB * MB]
         if total_ram and self._commit_limit:
             held = [(row[3], row[6]) for row in processes if row[0] in work]
             promised = 100.0 * sum(committed for _, committed in held)
@@ -739,7 +745,7 @@ class SimulatedSensors:
             return value if valid else None
 
         values = {f.name: number(data.get(f.name))
-                  for f in fields(Sample) if f.name not in ("t", "procs", "top", "promised")}
+                  for f in fields(Sample) if f.name not in ("t", "procs", "top", "promised", "work")}
         procs = [Proc(str(p["name"]), int(p.get("count", 1)),
                       float(p.get("cpu", 0)), float(p.get("ram_mb", 0)), float(p.get("gpu", 0)), float(p.get("commit_mb", 0)))
                  for p in data.get("procs") or []]

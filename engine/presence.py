@@ -179,6 +179,11 @@ class Presence:
             self._known = self.system.known_games()
         return _any_version(path) in {_any_version(known) for known in self._known} or _is_in_a_store(path)
 
+    @property
+    def open_pid(self):
+        """The game that is there, in use or not, whatever the options say."""
+        return self._open[0] if self._open else None
+
     def shown(self):
         """Pids of the programs with a window in sight, and of the one in front."""
         return self.system.shown() | ({self.front_pid} if self.front_pid else set())

@@ -112,9 +112,11 @@ class PresenceTest(unittest.TestCase):
         self.pc.show(EDITOR, 11)
         self.assertEqual(self.presence.update(301), (None, False))
         self.assertTrue(self.presence.is_open)
+        self.assertEqual((self.presence.game_pid, self.presence.open_pid), (None, 10))
         self.pc.alive.clear()
         self.presence.update(302)
         self.assertFalse(self.presence.is_open)
+        self.assertIsNone(self.presence.open_pid)
 
     def test_away(self):
         self.pc.idle = 599

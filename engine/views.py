@@ -9,6 +9,7 @@ from words import STATES as STATE_WORDS
 from surface import BUTTON, BUTTON_HOVER, INK, INK_2, PAD, RULE, SURFACE, WIDTH
 
 AGENT = "|agent"
+TOLD_SHOWN_S = 1800
 # state -> (fill, unfilled track of the same hue)
 FILL = {"ok": ("#338ced", "#1b2f45"), "near": ("#fbb315", "#43351a"), "over": ("#dc3c3d", "#45201f")}
 GOOD = "#0aac23"
@@ -509,6 +510,7 @@ class Views:
                 s.text(right, y, self.memory(proc, kind), anchor="ne")
                 y = s.text(PAD, y, s.clip(self.program(proc.name), 12, wide - 64)) + 1
             y += 10
+        y = self.draw_told(y)
         if waiting:
             y = s.text(PAD, y, self.say("Waiting"), weight="bold") + 3
             for job in waiting:
@@ -539,6 +541,31 @@ class Views:
         y = s.button(PAD, y, right, self.say("Let the next one through"), self.let_next, color=INK if waiting else INK_2,
                      tip=self.say("Starts the first job of the queue now, even over the limits." if waiting else "Nothing is queued."))
         s.button(PAD, y, right, self.say("Done"), lambda: self.show_page(None))
+
+    def draw_told(self, y):
+        """The sessions that were told their programs fill the memory, and those there is no way to tell."""
+        s, wide = self.sheet, WIDTH - 2 * PAD
+        now = self.clock()
+        recent = [one for one in self.told() if now - one["at"] < TOLD_SHOWN_S]
+        if recent:
+            y = s.text(PAD, y, self.say("Told to use less memory"), weight="bold", width=wide) + 3
+            y = self.draw_hogs(y, recent) + 10
+        deaf = self.deaf()
+        if deaf:
+            y = s.text(PAD, y, self.say("Could not be told"), weight="bold", width=wide) + 1
+            y = s.text(PAD, y, self.say("Its conversation is closed, or was open before Headroom was updated."),
+                       size=11, color=INK_2, width=wide) + 3
+            y = self.draw_hogs(y, deaf) + 10
+        return y
+
+    def draw_hogs(self, y, hogs):
+        s, right = self.sheet, WIDTH - PAD
+        for one in hogs:
+            what = f"{one['gb']:.1f} GB · " + self.say("{time} ago", time=self.span(self.clock() - one["at"]))
+            name = self.session({"session": one["session"], "agent": "Claude"})
+            s.text(right, y + 1, what, size=11, color=INK_2, anchor="ne")
+            y = s.text(PAD, y, s.clip(name, 12, right - PAD - s.measure(what, 11) - 8)) + 1
+        return y
 
     def draw_order(self, y, job, when, notes):
         """A job whole: its conversation, the command, and when and why."""
@@ -670,6 +697,9 @@ class Views:
                             "It starts as an icon by the clock, and makes room only when you open it.")
         y = self.switch(y, "Agents in the background", config["background"], lambda on: settings.switch("background", on),
                         "Agents' work runs with what you leave free, so the PC stays smooth. A full processor then holds heavy jobs only.")
+        y = self.switch(y, "Warn agents filling memory", config["tell_agents"], lambda on: settings.switch("tell_agents", on),
+                        "When memory is short, the agents whose programs hold a quarter of it are told, so that they stop them or use less. "
+                        "Headroom stops nothing.")
         y = self.switch(y, "Give way to games", config["game_mode"], lambda on: settings.switch("game_mode", on),
                         "In a game, agents' work uses only spare processor time and one heavy job at once.")
         y = self.switch(y, "Do more when I am away", config["away_boost"], lambda on: settings.switch("away_boost", on),

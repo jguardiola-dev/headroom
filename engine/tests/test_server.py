@@ -56,6 +56,43 @@ class ServerTest(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_the_note_about_the_memory(self):
+        asked, told, pending = [], [], []
+        self.server.take_note = lambda sessions, is_pending: asked.append(sessions) or pending.append(is_pending) or (
+            {"session": "b", "note": "too big"} if "b" in sessions else None)
+        self.server.confirm_note = told.append
+        self.assertEqual(self.call("POST", "/note", {"sessions": ["a", "b"]}), (200, {"session": "b", "note": "too big"}))
+        self.assertEqual(self.call("POST", "/note", {"sessions": ["a"]}), (200, {"note": None}))
+        self.call("POST", "/note", {"sessions": ["x" * 999] + ["a"] * 30})
+        self.assertEqual((len(asked[-1]), len(asked[-1][0])), (20, server_module.MAX_LABEL))
+        self.call("POST", "/note", {"sessions": ["a"], "pending": True})
+        self.assertEqual(pending, [False, False, False, True])
+        self.assertEqual(told, [])
+        self.assertEqual(self.call("POST", "/told", {"session": "b"}), (200, {"ok": True}))
+        self.assertEqual(told, ["b"])
+        for path, body in (("/note", {}), ("/note", {"sessions": "a"}), ("/note", {"sessions": ["a", 1]}),
+                           ("/told", {}), ("/told", {"session": 1})):
+            self.assertEqual(self.call("POST", path, body)[0], 400, (path, body))
+        for path, body in (("/note", {"sessions": ["b"]}), ("/told", {"session": "b"})):
+            self.assertEqual(self.call("POST", path, body, headers={"X-Headroom-Token": "wrong"})[0], 403)
+        self.assertEqual((len(asked), told), (4, ["b"]))
+
+    def test_the_note_does_not_wait_for_the_queue(self):
+        held, done = threading.Event(), threading.Event()
+
+        def hold():
+            with self.lock:
+                held.set()
+                done.wait(10)
+
+        threading.Thread(target=hold, daemon=True).start()
+        self.addCleanup(done.set)
+        held.wait(5)
+        started = time.monotonic()
+        self.assertEqual(self.call("POST", "/note", {"sessions": ["a"]}), (200, {"note": None}))
+        self.assertEqual(self.call("POST", "/told", {"session": "a"}), (200, {"ok": True}))
+        self.assertLess(time.monotonic() - started, 5)
+
     def acquire(self, kind="heavy", wait_s=0, label="job"):
         return self.call("POST", "/acquire",
                          {"kind": kind, "label": label, "session": "s", "wait_s": wait_s})

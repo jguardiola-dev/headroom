@@ -350,6 +350,41 @@ class PanelTest(unittest.TestCase):
         self.click("Done")
         self.assertIsNone(self.panel.page)
 
+    def test_who_was_told_it_fills_the_memory(self):
+        now = time.monotonic()
+        self.panel.told = lambda: [{"session": "s1", "gb": 36.04, "program": "python.exe", "at": now - 120},
+                                   {"session": "s2", "gb": 20.0, "program": "node.exe", "at": now - 1801}]
+        self.panel.title_of = {"s1": "Fixing the parser", "s3": "An old window"}.get
+        self.panel.show_page("details")
+        shown = self.texts()
+        self.assertIn("Told to use less memory", shown)
+        self.assertIn("Fixing the parser", shown)
+        self.assertIn("36.0 GB · 2 min ago", shown)
+        self.assertNotIn("20.0 GB", " ".join(shown))
+        self.assertNotIn("Could not be told", shown)
+        self.panel.told = lambda: []
+        self.panel.deaf = lambda: [{"session": "s3", "gb": 17.0, "program": "a.exe", "at": now - 50}]
+        self.panel.draw()
+        shown = self.texts()
+        self.assertNotIn("Told to use less memory", shown)
+        self.assertIn("Could not be told", shown)
+        self.assertIn("Its conversation is closed, or was open before Headroom was updated.", shown)
+        self.assertIn("An old window", shown)
+        self.assertTrue(any(text.startswith("17.0 GB · ") for text in shown))
+
+    def test_the_option_to_tell_agents_fits_one_line(self):
+        for language, label in (("en", "Warn agents filling memory"), ("es", "Avisar si llenan la memoria")):
+            self.settings.choose("language", language)
+            self.panel.show_page("options")
+            canvas, scale = self.panel.sheet.canvas, self.panel.sheet.scale
+            items = [i for i in canvas.find_all() if canvas.type(i) == "text"]
+            item = next(i for i in items if canvas.itemcget(i, "text") == label)
+            left, top, right, bottom = canvas.bbox(item)
+            beside = next(i for i in items if i != item and canvas.bbox(i)[1] == top)
+            self.assertLess(right, canvas.bbox(beside)[0], language)
+        self.click(label)
+        self.assertFalse(self.settings.config["tell_agents"])
+
     def test_who_was_promised_the_most_memory(self):
         self.sample = Sample(t=time.monotonic(), cpu=5, ram=50, commit=95, procs=[
             Proc("chrome.exe", 31, 6.0, 4096.0, 0, 5120.0)],

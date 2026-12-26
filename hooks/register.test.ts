@@ -10,6 +10,7 @@ type Setup = {
   waitMs?: number
   /** How long other paths take. */
   slow?: Record<string, number>
+  sessionId?: () => string
 }
 
 const LOST = {}
@@ -29,7 +30,7 @@ function fakeEngine(on: any, setup: Setup = {}) {
   const clock = mock.clock(on)
 
   mock.env(on, { USERPROFILE: 'C:/home' })
-  on('session.id', () => ({ value: 'session-1' }))
+  on('session.id', () => ({ value: setup.sessionId?.() ?? 'session-1' }))
   on('fs.read', () => {
     if (!hasFile()) throw new Error('ENOENT')
 
@@ -84,7 +85,7 @@ describe('gating', () => {
 
     await run($, 'npm run build')
 
-    expect(ran.map(one => one.after)).toEqual([['/acquire', '/wait', '/wait']])
+    expect(ran.map(one => one.after)).toEqual([['/acquire', '/note', '/wait', '/note', '/wait']])
     expect(engine.sent.at(-1)).toEqual({
       path: '/release',
       body: { ticket: 't1' },
@@ -329,5 +330,243 @@ describe('gating', () => {
     expect(ran.length).toBe(1)
     expect(engine.paths()).toEqual(['/acquire', '/release'])
     expect(engine.sent[0]?.body.folder).toBeUndefined()
+  })
+})
+
+describe('telling who fills the memory', () => {
+  const NOTE = { note: 'too much memory', session: 'session-1' }
+  type Delivery = {
+    submit?: (text: string) => Promise<object> | object
+    append?: () => object
+  }
+
+  /** Starts a session whose conversation takes notes as `delivery` says. */
+  async function start($: any, on: any, setup: Setup, delivery: Delivery = {}) {
+    const submitted: { text: string; wait?: boolean }[] = []
+    const appended: unknown[] = []
+    let launches = 0
+    const engine = fakeEngine(on, {
+      launch: async () => {
+        launches += 1
+
+        return 0
+      },
+      ...setup,
+    })
+    on('command.register', () => ({ value: { command: 'headroom' } }))
+    on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
+    on('prompt.submit', async (_: unknown, e: any) => {
+      submitted.push({ text: e.text, wait: e.wait })
+
+      return delivery.submit ? delivery.submit(e.text) : { text: e.text }
+    })
+    on('session.append', (_: unknown, e: any, next: any) => {
+      appended.push(e.message.content)
+
+      return delivery.append ? delivery.append() : next(e)
+    })
+    await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+    await engine.clock.settle()
+    const tick = async (times = 1) => {
+      for (let i = 0; i < times; i += 1) await engine.clock.advance(15_000)
+    }
+    const told = () => engine.sent.filter(one => one.path === '/told')
+
+    return { engine, submitted, appended, tick, told, launches: () => launches }
+  }
+
+  test('asks every 15 s with its ids, submits the note and confirms it', async ($, on) => {
+    const all = await start($, on, { answers: { '/note': [{ note: null }, NOTE, { note: null }] } })
+
+    await all.engine.clock.advance(14_000)
+    expect(all.engine.sent.length).toBe(0)
+    await all.engine.clock.advance(1_000)
+    expect(all.engine.sent).toEqual([{ path: '/note', body: { sessions: ['session-1'] } }])
+    expect(all.submitted.length).toBe(0)
+
+    await all.tick()
+
+    expect(all.submitted).toEqual([{ text: 'too much memory', wait: false }])
+    expect(all.appended.length).toBe(0)
+    expect(all.told()).toEqual([{ path: '/told', body: { session: 'session-1' } }])
+  })
+
+  test('a note that is dropped is left beside the conversation', async ($, on) => {
+    const all = await start($, on, { answers: { '/note': [NOTE] } }, {
+      submit: () => ({ drop: 'a Stop stands' }),
+    })
+
+    await all.tick()
+
+    expect(all.appended).toEqual([[{ type: 'text', text: 'too much memory' }]])
+    expect(all.told().length).toBe(1)
+  })
+
+  test('a note that cannot be submitted is left beside the conversation', async ($, on) => {
+    const all = await start($, on, { answers: { '/note': [NOTE] } }, {
+      submit: () => {
+        throw new Error('refused')
+      },
+    })
+
+    await all.tick()
+
+    expect(all.appended.length).toBe(1)
+    expect(all.told().length).toBe(1)
+  })
+
+  test('a note that got in nowhere is not told', async ($, on) => {
+    const all = await start($, on, { answers: { '/note': [NOTE] } }, {
+      submit: () => ({ drop: 'no' }),
+      append: () => ({ deny: 'no' }),
+    })
+
+    await all.tick(2)
+
+    expect(all.appended.length).toBe(2)
+    expect(all.told().length).toBe(0)
+  })
+
+  test('with no panel it says nothing and starts none', async ($, on) => {
+    const all = await start($, on, { hasFile: () => false, answers: { '/note': [NOTE] } })
+    const before = all.launches()
+
+    await all.tick(3)
+
+    expect(all.engine.sent.length).toBe(0)
+    expect(all.launches()).toBe(before)
+  })
+
+  test('a panel that does not answer is not started either', async ($, on) => {
+    const all = await start($, on, { answers: { '/note': [LOST] } })
+    const before = all.launches()
+
+    await all.tick(3)
+
+    expect(all.engine.paths()).toEqual(['/note', '/note', '/note'])
+    expect(all.launches()).toBe(before)
+  })
+
+  test('nothing is asked again while a note waits to get in', async ($, on) => {
+    let enter = () => {}
+    const entered = new Promise<object>(resolve => {
+      enter = () => resolve({ text: 'too much memory' })
+    })
+    const all = await start($, on, { answers: { '/note': [NOTE, { note: null }] } }, { submit: () => entered })
+
+    await all.tick(4)
+    // It only says that it is still here, or the panel would take it for closed.
+    expect(all.engine.paths()).toEqual(['/note', '/note', '/note', '/note'])
+    expect(all.engine.sent.map(one => one.body.pending)).toEqual([undefined, true, true, true])
+    expect(all.submitted.length).toBe(1)
+
+    enter()
+    await all.engine.clock.settle()
+    expect(all.engine.paths().slice(4)).toEqual(['/told'])
+    await all.tick()
+    expect(all.engine.paths().slice(4)).toEqual(['/told', '/note'])
+    expect(all.engine.sent.at(-1)?.body.pending).toBeUndefined()
+  })
+
+  for (const [reason, sessions] of [['clear', ['before', 'after']], ['resume', ['after']]] as const) {
+    test(`the ids it asks for after a ${reason}`, async ($, on) => {
+      let id = 'before'
+      on('session.end', (_: unknown, e: any) => ({ sessionId: e.sessionId }))
+      const all = await start($, on, { sessionId: () => id, answers: { '/note': [{ note: null }] } })
+
+      await all.tick()
+      await $.session.end({ reason, sessionId: 'before', resume: { id: 'before' } } as any)
+      id = 'after'
+      await all.tick()
+
+      expect(all.engine.sent.at(-1)?.body).toEqual({ sessions })
+    })
+  }
+
+  test('a lost confirmation is sent again before asking for anything', async ($, on) => {
+    const all = await start($, on, { answers: { '/note': [NOTE], '/told': [LOST, LOST, { ok: true }] } })
+
+    await all.tick(2)
+    expect(all.submitted.length).toBe(1)
+    expect(all.engine.paths()).toEqual(['/note', '/told', '/told'])
+    await all.tick()
+
+    expect(all.engine.paths().slice(3, 5)).toEqual(['/told', '/note'])
+  })
+
+  test('a note sent just before a command is held does not wait behind it', async ($, on) => {
+    const ran = fakeTool(on, [])
+    const all = await start(
+      $, on,
+      { answers: { '/note': [NOTE, { note: null }], '/acquire': [QUEUED], '/wait': [QUEUED, GRANTED] } },
+      { submit: () => new Promise(() => undefined) },
+    )
+
+    await all.tick()
+    expect(all.submitted.length).toBe(1)
+    const first = await run($, 'npm test')
+    expect(first.deny).toContain('too much memory')
+    expect(first.deny).not.toContain('subagent')
+
+    // Only once: the next one waits for its turn, and runs.
+    expect((await run($, 'npm test')).deny).toBeUndefined()
+    expect(ran.length).toBe(1)
+  })
+
+  test('two commands held at once get one note between them', async ($, on) => {
+    fakeTool(on, [])
+    const all = await start($, on, {
+      answers: { '/note': [NOTE, { note: null }], '/acquire': [QUEUED], '/wait': [QUEUED, GRANTED] },
+    })
+
+    const both = await Promise.all([run($, 'npm test'), run($, 'npm run build')])
+
+    expect(both.filter(one => one.deny !== undefined).length).toBe(1)
+    expect(all.told().length).toBe(1)
+    // Told before the place is given up, or the other could be given it too.
+    const paths = all.engine.paths()
+    expect(paths.indexOf('/told')).toBeLessThan(paths.indexOf('/cancel'))
+    // None is held any more, so the timer asks for notes again.
+    await all.tick()
+    expect(all.engine.sent.at(-1)).toEqual({ path: '/note', body: { sessions: ['session-1'] } })
+  })
+
+  test('a subagent is asked to pass it on', async ($, on) => {
+    fakeTool(on, [])
+    await start($, on, { answers: { '/note': [NOTE], '/acquire': [QUEUED], '/wait': [QUEUED] } })
+
+    expect((await run($, 'npm test', { agentId: 'a1' })).deny).toContain('tell whoever started you')
+  })
+
+  test('what the user paused is not refused with a note', async ($, on) => {
+    const ran = fakeTool(on, [])
+    const paused = { ...QUEUED, reasons: ['paused by you'] }
+    const all = await start($, on, {
+      answers: { '/note': [NOTE], '/acquire': [paused], '/wait': [paused, GRANTED] },
+    })
+
+    await run($, 'npm test')
+
+    expect(ran.length).toBe(1)
+    expect(all.engine.paths()).not.toContain('/note')
+  })
+
+  test('a command that is held is told in place of running', async ($, on) => {
+    const ran = fakeTool(on, [])
+    const all = await start($, on, {
+      // The second is the answer to the timer, which only says that it is still here.
+      answers: { '/acquire': [QUEUED], '/wait': [QUEUED], '/note': [{ note: null }, { note: null }, NOTE, { note: null }] },
+      waitMs: 20_000,
+    })
+
+    const running = run($, 'npm test')
+    for (let i = 0; i < 3; i += 1) await all.engine.clock.advance(20_000)
+    const answer = await running
+
+    expect(answer.deny).toContain('too much memory')
+    expect(answer.deny).toContain('did not run')
+    expect(ran.length).toBe(0)
+    expect(all.submitted.length).toBe(0)
+    expect(all.engine.paths().filter(path => path === '/cancel' || path === '/told')).toEqual(['/told', '/cancel'])
   })
 })

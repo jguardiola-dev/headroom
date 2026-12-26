@@ -15,6 +15,7 @@ type Reply = {
   patient?: boolean
   ok?: boolean
 }
+type Note = { note: string | null; session?: string }
 
 // Below the 30 s a fetch may take.
 const WAIT_S = 20
@@ -23,11 +24,23 @@ const GIVE_UP_MS = 10 * 60_000
 const PATIENT_MS = 15 * 60_000
 // A slot is given up after 90 s without a sign of life.
 const BEAT_MS = 25_000
+// How often it asks whether what this conversation started is filling the memory.
+const TELL_MS = 15_000
+const MAX_IDS = 20
 const OFF = 'Headroom off: work is not being held'
 const LOST = 'Headroom not answering: work is not being held'
 
 let isStarting = false
 let isDownUntil = 0
+// The telling under way, with its note once that is sent and waits to enter.
+let telling: { note?: string } | undefined
+// Told, but the panel does not know it yet.
+let unconfirmed: string | undefined
+// Commands of this session waiting for their turn: a note would wait behind them.
+let held = 0
+// Every id this conversation has had: a /clear changes it, and what was
+// started before keeps the old one.
+let ids: string[] = []
 
 async function endpoint($: EngineInterface): Promise<Endpoint | undefined> {
   try {
@@ -122,11 +135,12 @@ async function ask(
  * Waits for the engine to let this work start. Resolves the ticket it runs
  * under, none when there is no engine to ask, or why it may not run.
  */
-async function admit(
+async function queue(
   $: EngineInterface,
   kind: 'normal' | 'heavy',
   label: string,
   signal: AbortSignal,
+  isSubagent: boolean,
 ): Promise<{ deny: string } | { ticket?: string; wish?: object }> {
   // The panel shows the start of it, and the engine refuses very long requests.
   const wish = {
@@ -183,6 +197,19 @@ async function admit(
       }
     }
 
+    // What fills the memory may be its own: it is told now, not when it gets its turn.
+    // What the user has paused stays theirs to let through.
+    const note = why === 'paused by you' ? undefined : await noteForHeld($, signal)
+    if (note !== undefined) {
+      await ask($, '/cancel', { ticket })
+      $.ui.status(undefined)
+
+      return {
+        deny: `${note} This command did not run: Headroom was holding it (${why}). Run it again later.` +
+          (isSubagent ? ' You are a subagent: if those programs are not yours, tell whoever started you.' : ''),
+      }
+    }
+
     // An interrupt must not sit out the wait: the ticket could be granted
     // meanwhile, and nobody would be left to give the slot back.
     reply = await Promise.race([
@@ -207,6 +234,122 @@ async function admit(
   return { ticket, wish }
 }
 
+async function admit(
+  $: EngineInterface,
+  kind: 'normal' | 'heavy',
+  label: string,
+  signal: AbortSignal,
+  isSubagent: boolean,
+): ReturnType<typeof queue> {
+  held += 1
+  try {
+    return await queue($, kind, label, signal, isSubagent)
+  } finally {
+    held -= 1
+  }
+}
+
+async function remember($: EngineInterface): Promise<void> {
+  const id = await $.session.id()
+  ids = [...ids.filter(one => one !== id), id].slice(-MAX_IDS)
+}
+
+/** Puts the note in the conversation, and says whether it got in. */
+async function deliver($: EngineInterface, note: string): Promise<boolean> {
+  try {
+    // Enters the running turn, or wakes an idle session.
+    const sent = await $.prompt.submit({ text: note, wait: false })
+    if (sent.drop === undefined) return true
+  } catch {
+    // Left beside the conversation instead, for its next request.
+  }
+  try {
+    const kept = await $.session.append({
+      message: { type: 'user', content: [{ type: 'text', text: note }] },
+    })
+
+    return kept.deny === undefined
+  } catch {
+    return false
+  }
+}
+
+/** Runs it as the telling under way. The caller has seen that there is none. */
+async function asTelling<T>(pass: (mine: { note?: string }) => Promise<T>): Promise<T> {
+  const mine = (telling = {})
+  try {
+    return await pass(mine)
+  } finally {
+    // Another may be under way by now, after a /clear.
+    if (telling === mine) telling = undefined
+  }
+}
+
+/** Says that the note is in. Kept until the panel answers, or it would give it again. */
+async function confirm($: EngineInterface, session: string): Promise<boolean> {
+  unconfirmed = session
+  const at = await endpoint($)
+  const reply = at && (await call<Reply>($, at, '/told', { session }))
+  if (reply?.ok) unconfirmed = undefined
+
+  return unconfirmed === undefined
+}
+
+/**
+ * What the panel has to say about the memory to this conversation. It never
+ * starts the panel: with none there is nothing to say.
+ */
+async function nextNote($: EngineInterface): Promise<{ note: string; session: string } | undefined> {
+  await remember($)
+  if (unconfirmed !== undefined && !(await confirm($, unconfirmed))) return undefined
+  const at = await endpoint($)
+  const reply = at && (await call<Note>($, at, '/note', { sessions: ids }))
+
+  return reply?.note && reply.session ? { note: reply.note, session: reply.session } : undefined
+}
+
+/** The note a held command is refused with. It never fails: the holding goes on without one. */
+async function noteForHeld($: EngineInterface, signal: AbortSignal): Promise<string | undefined> {
+  // One already sent would wait behind this very command. Given once, or it would refuse them all.
+  if (telling) {
+    const { note } = telling
+    telling.note = undefined
+
+    return note
+  }
+  try {
+    return await asTelling(async () => {
+      const found = await nextNote($)
+      if (!found || signal.aborted) return undefined
+      await confirm($, found.session)
+
+      return found.note
+    })
+  } catch {
+    return undefined
+  }
+}
+
+async function tell($: EngineInterface): Promise<void> {
+  try {
+    if (telling || held > 0) {
+      // A note enters only when the command under way ends: until then this only says it is still here.
+      const at = await endpoint($)
+      if (at) await call($, at, '/note', { sessions: ids, pending: true })
+
+      return
+    }
+    await asTelling(async mine => {
+      const found = await nextNote($)
+      if (!found) return
+      mine.note = found.note
+      if (await deliver($, found.note)) await confirm($, found.session)
+    })
+  } catch {
+    // Telling is extra: nothing here may disturb the session.
+  }
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -218,8 +361,20 @@ export const register: Register = on => {
       isStarting = false
       if (!isUp) $.ui.status('Headroom could not start: work is not being held')
     })
+    void remember($).catch(() => undefined)
+    $.clock.every(TELL_MS, () => void tell($))
 
     return next(e)
+  })
+
+  // Its programs stay its own after a /clear. Another conversation that takes
+  // its place, as on /resume, must not hear about them.
+  on('session.end', async ($, e, next) => {
+    const ended = await next(e)
+    if (e.reason !== 'clear') ids = []
+    telling = undefined
+
+    return ended
   })
 
   on('command.run', { command: 'headroom' }, async $ => {
@@ -257,7 +412,7 @@ export const register: Register = on => {
       const kind = classify(command, shell)
       if (kind === 'light') return next(e)
 
-      const turn = await admit($, kind, command, next.signal)
+      const turn = await admit($, kind, command, next.signal, e.agentId !== undefined)
       if ('deny' in turn) return turn
       let { ticket } = turn
       if (ticket === undefined) return next(e)
@@ -310,7 +465,7 @@ export const register: Register = on => {
   // An agent takes no slot: its own commands ask for theirs, and holding one
   // here would leave it waiting on itself.
   on('tool.run', { tool: ['Agent', 'Workflow'] }, async ($, e, next) => {
-    const turn = await admit($, 'normal', `${e.tool} start`, next.signal)
+    const turn = await admit($, 'normal', `${e.tool} start`, next.signal, e.agentId !== undefined)
 
     return 'deny' in turn ? turn : next(e)
   }).catch(($, e, next) => {

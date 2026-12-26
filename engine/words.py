@@ -60,6 +60,13 @@ ES = {
     "The agents start nothing new until it goes down. What is running goes on.": "Los agentes no empiezan nada nuevo hasta que baje. Lo que está en marcha sigue.",
     "The agents start nothing new until you resume.": "Los agentes no empiezan nada nuevo hasta que reanudes.",
     "Without readings there is no way to know how loaded the PC is.": "Sin lecturas no hay forma de saber lo cargado que va el PC.",
+    # Who fills the memory
+    "Told to use less memory": "Avisados de que gastan mucha memoria", "Could not be told": "No se les pudo avisar",
+    "Its conversation is closed, or was open before Headroom was updated.":
+        "Su conversación está cerrada, o se abrió antes de actualizar Headroom.",
+    "Warn agents filling memory": "Avisar si llenan la memoria",
+    "When memory is short, the agents whose programs hold a quarter of it are told, so that they stop them or use less. Headroom stops nothing.":
+        "Cuando falta memoria se avisa a los agentes cuyos programas ocupan la cuarta parte, para que los paren o gasten menos. Headroom no para nada.",
     # Peaks
     "Peaks": "Picos", "Last 3 hours": "Últimas 3 horas", "No data yet": "Aún no hay datos", "No peaks in the last 24 hours": "Ningún pico en las últimas 24 horas",
     "now": "ahora", "{count} s": "{count} s", "{count} min": "{count} min", "yesterday {time}": "ayer {time}", "unknown": "desconocido", "playing {game}": "jugando a {game}",
